@@ -9,6 +9,7 @@
 # and compressed files (LZNT1) in KOMPR.  The files are
 # also kept in DIR/files for comparison.
 # SECTOR: the bytes per sector the volume has (4096: as on a 4Kn disk).
+# FORMAT=ntfmt: formatted by build/host/test_ntfmt instead of mkntfs.
 #   tests/ntfs_image.sh DIR [SIZE_MB [CLUSTER [SECTOR]]]   -> DIR/ntfs.img
 set -eu
 dir=$1; size=${2:-64}; cluster=${3:-4096}; sector=${4:-512}
@@ -33,7 +34,11 @@ for i in $(seq 1 150); do
 done
 
 truncate -s "${size}M" "$img"
-mkntfs -q -F -Q -c "$cluster" -s "$sector" -L OPENASPI "$img" >/dev/null 2>&1
+if test "${FORMAT:-}" = ntfmt; then     # OFORMAT's format (tests/ntfmt_host.sh)
+    SECTOR=$sector "$(dirname "$0")/../build/host/test_ntfmt" "$img" "$cluster" OPENASPI >/dev/null
+else
+    mkntfs -q -F -Q -c "$cluster" -s "$sector" -L OPENASPI "$img" >/dev/null 2>&1
+fi
 loop=$(udisksctl loop-setup --no-user-interaction -f "$img" | sed -n 's/.* as \(\/dev\/[a-z0-9]*\)\.$/\1/p')
 trap 'udisksctl unmount --no-user-interaction -b "$loop" >/dev/null 2>&1 || true; udisksctl loop-delete --no-user-interaction -b "$loop" >/dev/null 2>&1 || true' EXIT
 udisksctl mount --no-user-interaction -b "$loop" >/dev/null

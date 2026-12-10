@@ -18,7 +18,7 @@ H        := $(BUILD)/host
 
 TESTBINS := $(H)/test_exfat $(H)/test_exfat_write $(H)/test_exchk $(H)/test_exfmt \
 	$(H)/test_fatchk $(H)/test_defrag $(H)/test_fat_format $(H)/test_part $(H)/test_fat_write $(H)/test_exfat_big \
-	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap $(H)/test_ntfschk
+	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap $(H)/test_ntfschk $(H)/test_ntfmt
 
 .PHONY: ntfs-check fuse fuse-check all test check dos-check clean
 all: $(TESTBINS)
@@ -41,6 +41,7 @@ check: all test dos-check
 	sh tests/ntfsrec_host.sh
 	bash tests/exchk_host.sh
 	bash tests/exfmt_host.sh
+	sh tests/ntfmt_host.sh
 	bash tests/fatfmt_host.sh
 	bash tests/exfat_write.sh
 	$(H)/test_texfat_crash
@@ -96,6 +97,7 @@ $(H)/test_fat_format: tests/fat_format_test.c src/fat/fat_format.c $(HDR)
 $(H)/test_fat_write: tests/fat_write_test.c $(FATSRC) $(HDR)
 $(H)/test_part: tests/part_test.c src/part/part.c $(HDR)
 $(H)/test_lnk: tests/lnk_test.c src/lnk.c $(HDR)
+$(H)/test_ntfmt: tests/ntfmt_test.c src/ntfs/ntfs_format.c $(HDR)
 # TexFAT transactions against power failures (through the common interface)
 $(H)/test_texfat_crash: tests/texfat_crash_test.c src/vol.c src/exfat/exfat_check.c src/exfat/exfat_format.c $(EXFAT) $(HDR)
 $(H)/test_texfat_crash: CPPFLAGS += -DOFS_NO_FAT -DOFS_NO_NTFS -DOFS_NO_ISO -DOFS_NO_UDF
@@ -110,6 +112,7 @@ $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse $(H)/test_ntfschk: CPPFLAGS += -
 # a host program with 64-bit printf (the library is checked as C90 elsewhere)
 $(H)/test_exfat_big: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
 $(H)/test_recover: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
+$(H)/test_ntfmt: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
 $(TESTBINS):
 	mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^)
