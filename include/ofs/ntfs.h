@@ -51,6 +51,11 @@
 
 #define OFS_NTFS_ROOT   5        /* MFT record of the root directory */
 #define OFS_NTFS_MFTRUNS 16
+/* the defragmentation's calls (ntfs_defrag.c); under DOS only with
+   OFS_NTFS_RELOCATE */
+#if !defined(OFS_READONLY) && (!defined(__WATCOMC__) || defined(OFS_NTFS_RELOCATE))
+#define OFS_NTFS_HAS_RELOCATE 1
+#endif
 
 typedef int (*ofs_ntfs_read_fn)(void *dev, ofs_lba lba, void OFS_FAR *buf);
 typedef int (*ofs_ntfs_write_fn)(void *dev, ofs_lba lba, const void OFS_FAR *buf);
@@ -228,5 +233,36 @@ int ofs_ntfs_rename(struct ofs_ntfs *, struct ofs_ntfs_file *dir, ofs_u32 no, st
 #define OFS_NTFS_EA_REMOVE  3
 int ofs_ntfs_ea_set(struct ofs_ntfs *, struct ofs_ntfs_file *f, const char *name, const void OFS_FAR *val,
                     ofs_u16 vlen, int how, ofs_u16 time, ofs_u16 date);
+#ifdef OFS_NTFS_HAS_RELOCATE
+/* Defragmentation.  ofs_ntfs_records: the records $MFT has.
+   ofs_ntfs_extent: the next non-resident attribute with clusters of
+   base record no from *pos (0: the first; OFS_NTFS_END: no more, also for
+   records not in use and extension records): where its clusters are and
+   whether ofs_ntfs_relocate can move it -- not when the record is a system
+   file (below 16) or has an attribute list, the attribute is compressed,
+   sparse or not its first extent, or the switch of its runlist would
+   change more than one 512-byte block of the record.  count all ones:
+   more runs than can be told (not movable).  ofs_ntfs_relocate moves the
+   attribute at off of record no to the free clusters from to, in one run:
+   they are marked in $Bitmap, the data is copied, the record's block with
+   the runlist written (its update sequence number kept: one sector
+   write switches it), the old clusters freed; a power loss leaves at
+   worst clusters marked that nothing uses.  Needs ofs_ntfs_set_write.
+   OFS_NTFS_EFULL: a target cluster is in use; OFS_NTFS_ENOSPACE: not
+   movable.  freed (0: none) is told each run of old clusters freed. */
+struct ofs_ntfs_ext {
+    ofs_u32 first, count;        /* the first cluster, clusters allocated */
+    ofs_u32 type;                /* the attribute type ($DATA 80h ...) */
+    ofs_u16 off;                 /* the attribute's place in the record */
+    ofs_u8 frag;                 /* in more than one piece */
+    ofs_u8 dir;                  /* a directory's index ($INDEX_ALLOCATION, its $BITMAP) */
+    ofs_u8 movable;
+};
+int ofs_ntfs_records(struct ofs_ntfs *, ofs_u32 *n);
+int ofs_ntfs_extent(struct ofs_ntfs *, ofs_u32 no, unsigned *pos, struct ofs_ntfs_ext *);
+typedef void (*ofs_ntfs_freed_fn)(void *ctx, ofs_u32 lcn, ofs_u32 len);
+int ofs_ntfs_relocate(struct ofs_ntfs *, ofs_u32 no, unsigned off, ofs_u32 to, ofs_ntfs_freed_fn freed,
+                      void *ctx);
+#endif
 #endif
 #endif

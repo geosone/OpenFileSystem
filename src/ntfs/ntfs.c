@@ -3121,4 +3121,194 @@ int ofs_ntfs_ea_set(struct ofs_ntfs *v, struct ofs_ntfs_file *f, const char *nam
     if (!date) c.at = -1;
     return finish_si(v, f, 0, 0, 0, &c, &total);
 }
+#ifdef OFS_NTFS_HAS_RELOCATE
+/* ---- defragmenting: moving a non-resident attribute ----
+   The attribute's runlist is rewritten in its record with the record's
+   update sequence number kept: each 512-byte block of a record carries
+   that number by itself, so when the new mapping pairs change one block
+   only, writing that block switches the attribute at once (a sector is
+   never written in part).  The attribute keeps its length (the new pairs,
+   one run, are not longer than the old ones; zeros after them), so
+   nothing else in the record moves.  Order: the new clusters marked in
+   $Bitmap, the data copied, the block written, the old clusters freed: a
+   power loss leaves at worst clusters marked that nothing uses. */
+
+int ofs_ntfs_records(struct ofs_ntfs *v, ofs_u32 *n)
+{
+    const ofs_u8 *a;
+    int rc;
+    if ((rc = load_rec(v, 0, v->rec, &v->rec_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+    if (!(a = find_attr(v, v->rec, AT_DATA, 0)) || !a[8]) return OFS_NTFS_EBAD;
+    *n = (ofs_u32)(rd64(a + 0x30) / v->rec_size);
+    return OFS_NTFS_OK;
+}
+
+/* b's update sequence as on the disk, its number kept (usa_open undoes it) */
+static int usa_keep(ofs_u8 *b, unsigned size)
+{
+    unsigned ofs = rd16(b + 4), cnt = rd16(b + 6), i;
+    ofs_u16 usn;
+    if (cnt != size / 512 + 1 || ofs + 2 * cnt > 512) return OFS_NTFS_EBAD;
+    usn = rd16(b + ofs);
+    for (i = 1; i < cnt; ++i) {
+        b[ofs + 2 * i] = b[i * 512 - 2];
+        b[ofs + 2 * i + 1] = b[i * 512 - 1];
+        wr16(b + i * 512 - 2, usn);
+    }
+    return OFS_NTFS_OK;
+}
+
+/* the record in rec (fixups undone) with attribute off on one run of
+   total clusters at lcn: into rec2 as the disk has it; *blk the block that
+   differs, OFS_NTFS_ENOSPACE when more than one would (rec stays) */
+static int reloc_rec(struct ofs_ntfs *v, unsigned off, ofs_u32 lcn, ofs_u32 total, unsigned *blk)
+{
+    ofs_u8 *a = v->rec2 + off;
+    struct ofs_ntfs_run nr;
+    unsigned mpoff, alen, i, diff = 0;
+    int rc;
+    nr.vcn = 0; nr.len = total; nr.lcn = lcn;
+    v->rec2_no = NONE;
+    memcpy(v->rec2, v->rec, v->rec_size);
+    mpoff = rd16(a + 0x20); alen = (unsigned)rd32(a + 4);
+    if (mpoff + runs_put(&nr, 1, 0) > alen) return OFS_NTFS_ENOSPACE;
+    memset(a + mpoff, 0, alen - mpoff);
+    runs_put(&nr, 1, a + mpoff);
+    if ((rc = usa_keep(v->rec2, v->rec_size)) || (rc = usa_keep(v->rec, v->rec_size))) return rc;
+    *blk = 0;
+    for (i = 0; i < v->rec_size / 512u; ++i)
+        if (memcmp(v->rec + i * 512, v->rec2 + i * 512, 512)) { *blk = i; ++diff; }
+    usa_open(v->rec);
+    return diff > 1 ? OFS_NTFS_ENOSPACE : OFS_NTFS_OK;
+}
+
+/* whether attribute off of record no in rec, with the runs rs, may move:
+   not a system file, no attribute list, not compressed nor sparse, lowest
+   VCN 0, every run allocated, one run fits where the pairs are */
+static int movable(struct ofs_ntfs *v, ofs_u32 no, unsigned off, const struct ofs_ntfs_run *rs, unsigned n)
+{
+    const ofs_u8 *a = v->rec + off;
+    unsigned i, blk;
+    ofs_u32 total = 0;
+    if (no < 16 || !n || find_attr(v, v->rec, AT_LIST, 0) || rd16(a + 0x0C) & 0x80FF || rd32(a + 0x10) ||
+        rd32(a + 0x14))
+        return 0;
+    for (i = 0; i < n; ++i) {
+        if (rs[i].lcn == NONE) return 0;
+        total += rs[i].len;
+    }
+    /* at the worst place (the highest cluster): one block only? */
+    return !reloc_rec(v, off, v->clusters - total, total, &blk);
+}
+
+int ofs_ntfs_extent(struct ofs_ntfs *v, ofs_u32 no, unsigned *pos, struct ofs_ntfs_ext *x)
+{
+    struct ofs_ntfs_run *rs = (struct ofs_ntfs_run *)v->idx;
+    const ofs_u8 *a;
+    ofs_u32 alen, t, prev;
+    unsigned n, i, off;
+    int rc;
+    if ((rc = load_rec(v, no, v->rec, &v->rec_no))) return rc;
+    if (rd32(v->rec + 0x20) || rd16(v->rec + 0x24)) return OFS_NTFS_END;   /* an extension record */
+    for (off = *pos ? *pos : rd16(v->rec + 0x14); off + 8 <= v->rec_size; off += alen) {
+        a = v->rec + off;
+        if ((t = rd32(a)) == AT_END) break;
+        alen = rd32(a + 4);
+        if (alen < 0x18 || alen > v->rec_size - off) return OFS_NTFS_EBAD;
+        if (!a[8]) continue;
+        if (alen < 0x40) return OFS_NTFS_EBAD;
+        v->idx_no = NONE;
+        memset(x, 0, sizeof(*x));
+        if ((rc = runs_get(a, rs, &n))) {
+            if (rc != OFS_NTFS_ENOSPACE) return rc;
+            x->count = NONE;                    /* too many runs to tell */
+        } else {
+            for (prev = NONE, i = 0; i < n; ++i) {
+                if (rs[i].lcn == NONE) continue;
+                if (!x->count) x->first = rs[i].lcn;
+                else if (rs[i].lcn != prev) x->frag = 1;
+                x->count += rs[i].len;
+                prev = rs[i].lcn + rs[i].len;
+            }
+            if (!x->count) continue;
+            x->movable = (ofs_u8)movable(v, no, off, rs, n);
+        }
+        x->off = (ofs_u16)off;
+        x->type = t;
+        x->dir = (ofs_u8)(t == AT_IALLOC || (t == AT_BITMAP && rd16(v->rec + 0x16) & 2));
+        *pos = off + (unsigned)alen;
+        return OFS_NTFS_OK;
+    }
+    return OFS_NTFS_END;
+}
+
+static int bm_used(struct ofs_ntfs *v, ofs_u32 c, int *used)
+{
+    ofs_u8 *s;
+    int rc;
+    if (c >= v->clusters) return OFS_NTFS_EBAD;
+    if ((rc = bm_sector(v, c, &s))) return rc;
+    *used = s[c >> 3 & 511] >> (c & 7) & 1;
+    return OFS_NTFS_OK;
+}
+
+int ofs_ntfs_relocate(struct ofs_ntfs *v, ofs_u32 no, unsigned off, ofs_u32 to, ofs_ntfs_freed_fn freed, void *ctx)
+{
+    struct ofs_ntfs_run *rs = (struct ofs_ntfs_run *)v->idx, r;
+    unsigned n, i, blk, per, sh = v->sshift - 9u;
+    ofs_u32 total = 0, k, c, run;
+    ofs_lba src, dst;
+    const ofs_u8 *a;
+    int rc, u;
+    if (!v->write || !v->bm_nruns) return OFS_NTFS_EROFS;
+    /* the attribute and its runs; the switch must take one block */
+    v->rec_no = NONE;
+    if ((rc = load_rec(v, no, v->rec, &v->rec_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+    a = v->rec + off;
+    if (rd32(v->rec + 0x20) || off < rd16(v->rec + 0x14) || off + 0x40 > v->rec_size || !a[8] ||
+        rd32(a + 4) > v->rec_size - off)
+        return OFS_NTFS_EBAD;
+    v->idx_no = NONE;
+    if ((rc = runs_get(a, rs, &n))) return rc;
+    for (i = 0; i < n; ++i) total += rs[i].len;
+    if (!movable(v, no, off, rs, n) || (rc = reloc_rec(v, off, to, total, &blk)))
+        return OFS_NTFS_ENOSPACE;
+    for (c = 0; c < total; ++c) {
+        if ((rc = bm_used(v, to + c, &u))) return rc;
+        if (u) return OFS_NTFS_EFULL;
+    }
+    /* the new clusters taken (log_reset reads through rec and rec2) */
+    if ((rc = log_reset(v)) || (rc = bm_set(v, to, total, 1))) return rc;
+    /* the data, a device sector at a time, run by run of the record */
+    v->rec_no = NONE;
+    if ((rc = load_rec(v, no, v->rec, &v->rec_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+    a = v->rec + off;
+    per = 1u << (v->cshift - sh);               /* device sectors per cluster */
+    v->idx_no = NONE;
+    for (k = 0; k < total; k += run) {
+        if ((rc = attr_run(a, k, &r))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+        run = r.len - (k - r.vcn);
+        src = ((ofs_lba)(r.lcn + (k - r.vcn)) << v->cshift) >> sh;
+        dst = ((ofs_lba)(to + k) << v->cshift) >> sh;
+        for (c = 0; c < run * per; ++c) {
+            if (v->read(v->dev, v->start + src + c, v->idx)) return OFS_NTFS_EIO;
+            if (v->write(v->dev, v->start + dst + c, v->idx)) return OFS_NTFS_EWRITE;
+        }
+    }
+    /* the switch: the block of the record that differs */
+    if ((rc = reloc_rec(v, off, to, total, &blk))) return rc;
+    if ((rc = mft_sector(v, no * (v->rec_size / 512u) + blk, &dst))) return rc;
+    if ((rc = blk_patch(v, dst, 0, v->rec2 + blk * 512, 512))) return rc;
+    v->rec2_no = NONE;
+    /* the old clusters free: the runs of the record as it was (rec) */
+    v->rec_no = NONE;
+    if ((rc = runs_get(v->rec + off, rs, &n))) return rc;
+    for (i = 0; i < n; ++i) {
+        if ((rc = bm_set(v, rs[i].lcn, rs[i].len, 0))) return rc;
+        if (freed) freed(ctx, rs[i].lcn, rs[i].len);
+    }
+    v->idx_no = NONE;
+    return OFS_NTFS_OK;
+}
+#endif
 #endif

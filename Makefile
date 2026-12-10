@@ -18,7 +18,7 @@ H        := $(BUILD)/host
 
 TESTBINS := $(H)/test_exfat $(H)/test_exfat_write $(H)/test_exchk $(H)/test_exfmt \
 	$(H)/test_fatchk $(H)/test_defrag $(H)/test_fat_format $(H)/test_part $(H)/test_fat_write $(H)/test_exfat_big \
-	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap $(H)/test_ntfschk $(H)/test_ntfmt
+	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap $(H)/test_ntfschk $(H)/test_ntfmt $(H)/test_ntdefrag
 
 .PHONY: ntfs-check fuse fuse-check all test check dos-check clean
 all: $(TESTBINS)
@@ -42,6 +42,7 @@ check: all test dos-check
 	bash tests/exchk_host.sh
 	bash tests/exfmt_host.sh
 	sh tests/ntfmt_host.sh
+	sh tests/ntdefrag_host.sh
 	bash tests/fatfmt_host.sh
 	bash tests/exfat_write.sh
 	$(H)/test_texfat_crash
@@ -54,11 +55,11 @@ check: all test dos-check
 # the longer NTFS tests: random trees through ntfs-3g in all cluster sizes
 # (SEEDS from FIRST), a fragmented $MFT, and FUZZ damaged MFT records and
 # index blocks under AddressSanitizer (the reader, the check, its repair,
-# the recovery)
+# the recovery, the defragmentation: analysing and FULL)
 FIRST ?= 1
 SEEDS ?= 8
 FUZZ  ?= 2000
-ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/test_recover_asan $(H)/ofsfuse
+ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/test_recover_asan $(H)/test_ntdefrag_asan $(H)/ofsfuse
 	sh tests/ntfs_write.sh
 	sh tests/ntfs_diff.sh $(FIRST) $(SEEDS)
 	sh tests/ntfs_mftfrag.sh
@@ -69,10 +70,19 @@ ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/test_
 		$(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
 	RECOVER_NULL=1 RECOVER_FLAGS=SCD python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img \
 		$(H)/test_recover_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0
+	sh tests/ntdefrag_image.sh $(BUILD)/ntdefrag-fuzz 32 4096 >/dev/null
+	MODE=A python3 -I tests/ntfs_fuzz.py $(BUILD)/ntdefrag-fuzz/ntfs.img $(H)/test_ntdefrag_asan $(FIRST) $(FUZZ) \
+		$(BUILD)/ntdefrag-fuzz 0,2
+	MODE=F python3 -I tests/ntfs_fuzz.py $(BUILD)/ntdefrag-fuzz/ntfs.img $(H)/test_ntdefrag_asan $(FIRST) $(FUZZ) \
+		$(BUILD)/ntdefrag-fuzz 0,2
 
 $(H)/test_recover_asan: tests/recover_test.c src/fat/fat_recover.c src/exfat/exfat_recover.c src/ntfs/ntfs_recover.c $(HDR)
 	@mkdir -p $(H)
 	$(CC) $(CPPFLAGS) -std=c99 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(filter %.c,$^)
+
+$(H)/test_ntdefrag_asan: tests/ntdefrag_test.c src/ntfs/ntfs_defrag.c src/ntfs/ntfs.c $(CPSRC) $(HDR)
+	@mkdir -p $(H)
+	$(CC) $(CPPFLAGS) -DOFS_NTFS_MAXSECT=4096 -std=c90 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(filter %.c,$^)
 
 $(H)/test_ntfschk_asan: tests/ntfschk_test.c src/ntfs/ntfs_check.c $(CPSRC) $(HDR)
 	@mkdir -p $(H)
@@ -98,6 +108,7 @@ $(H)/test_fat_write: tests/fat_write_test.c $(FATSRC) $(HDR)
 $(H)/test_part: tests/part_test.c src/part/part.c $(HDR)
 $(H)/test_lnk: tests/lnk_test.c src/lnk.c $(HDR)
 $(H)/test_ntfmt: tests/ntfmt_test.c src/ntfs/ntfs_format.c $(HDR)
+$(H)/test_ntdefrag: tests/ntdefrag_test.c src/ntfs/ntfs_defrag.c src/ntfs/ntfs.c $(CPSRC) $(HDR)
 # TexFAT transactions against power failures (through the common interface)
 $(H)/test_texfat_crash: tests/texfat_crash_test.c src/vol.c src/exfat/exfat_check.c src/exfat/exfat_format.c $(EXFAT) $(HDR)
 $(H)/test_texfat_crash: CPPFLAGS += -DOFS_NO_FAT -DOFS_NO_NTFS -DOFS_NO_ISO -DOFS_NO_UDF
@@ -108,7 +119,7 @@ $(H)/test_bmap: CPPFLAGS += -DOFS_NO_ISO -DOFS_NO_UDF -DOFS_NTFS_MAXSECT=4096 -D
 $(H)/ofimg: tools/ofimg.c src/exfat/exfat_format.c $(EXFAT) $(HDR)
 $(H)/test_fat_write: CPPFLAGS += -DOFS_FAT_MAXSECT=4096
 $(H)/test_exfat_big: CPPFLAGS += -DOFS_EXFAT_MAXSECT=4096
-$(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse $(H)/test_ntfschk: CPPFLAGS += -DOFS_NTFS_MAXSECT=4096
+$(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse $(H)/test_ntfschk $(H)/test_ntdefrag: CPPFLAGS += -DOFS_NTFS_MAXSECT=4096
 # a host program with 64-bit printf (the library is checked as C90 elsewhere)
 $(H)/test_exfat_big: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
 $(H)/test_recover: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
