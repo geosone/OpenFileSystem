@@ -4,8 +4,9 @@ an MFT record or an index block of IMAGE (keeping the update sequence
 fixups valid, so the change gets past them), and runs TEST --dump on it.
 The reader must end with a result (0 or 1), never with a sanitizer report
 (exit code 99), a crash or a hang (4 times the time of the undamaged image, at least 10 s);
-it stops after 5 failures.
-    ntfs_fuzz.py IMAGE TEST SEED COUNT WORKDIR"""
+it stops after 5 failures.  OK: the exit codes that are results (default
+0,1; the check's 2 is "no NTFS", a damaged record 0).
+    ntfs_fuzz.py IMAGE TEST SEED COUNT WORKDIR [OK]"""
 import os
 import random
 import resource
@@ -15,6 +16,7 @@ import sys
 import time
 
 image, test, seed, count, work = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+ok = [int(x) for x in (sys.argv[6] if len(sys.argv) > 6 else '0,1').split(',')]
 orig = open(image, 'rb').read()
 spc = orig[0x0D] if orig[0x0D] <= 0x80 else 1 << (256 - orig[0x0D])
 csize = 512 * spc
@@ -71,7 +73,7 @@ for i in range(count):
         err = r.stderr.decode(errors='replace')
     except subprocess.TimeoutExpired:
         rc, err = 'hang', ''
-    if rc not in (0, 1):
+    if rc not in ok:
         bad += 1
         keep = os.path.join(work, 'fail-%d-%d.img' % (seed, i))
         with open(keep, 'wb') as f:

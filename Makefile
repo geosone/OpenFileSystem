@@ -18,7 +18,7 @@ H        := $(BUILD)/host
 
 TESTBINS := $(H)/test_exfat $(H)/test_exfat_write $(H)/test_exchk $(H)/test_exfmt \
 	$(H)/test_fatchk $(H)/test_defrag $(H)/test_fat_format $(H)/test_part $(H)/test_fat_write $(H)/test_exfat_big \
-	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap
+	$(H)/ofimg $(H)/test_ntfs $(H)/test_texfat_crash $(H)/test_exdefrag $(H)/test_recover $(H)/test_lnk $(H)/test_bmap $(H)/test_ntfschk
 
 .PHONY: ntfs-check fuse fuse-check all test check dos-check clean
 all: $(TESTBINS)
@@ -46,6 +46,7 @@ check: all test dos-check
 	bash tests/exfat_big.sh
 	bash tests/ofimg_host.sh
 	bash tests/ntfs_host.sh
+	sh tests/ntfschk_host.sh
 	sh tests/bmap_host.sh
 
 # the longer NTFS tests: random trees through ntfs-3g in all cluster sizes
@@ -54,12 +55,17 @@ check: all test dos-check
 FIRST ?= 1
 SEEDS ?= 8
 FUZZ  ?= 2000
-ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse
+ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/ofsfuse
 	sh tests/ntfs_write.sh
 	sh tests/ntfs_diff.sh $(FIRST) $(SEEDS)
 	sh tests/ntfs_mftfrag.sh
 	sh tests/ntfs_image.sh $(BUILD)/ntfs-fuzz 64 4096 >/dev/null
 	python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img $(H)/test_ntfs_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz
+	python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img $(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
+
+$(H)/test_ntfschk_asan: tests/ntfschk_test.c src/ntfs/ntfs_check.c $(CPSRC) $(HDR)
+	@mkdir -p $(H)
+	$(CC) $(CPPFLAGS) -DOFS_NTFS_MAXSECT=4096 -std=c90 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(filter %.c,$^)
 
 $(H)/test_ntfs_asan: tests/ntfs_test.c src/ntfs/ntfs.c $(CPSRC) $(HDR)
 	@mkdir -p $(H)
@@ -69,6 +75,7 @@ $(H)/test_exfat: tests/exfat_test.c $(EXFAT) $(HDR)
 $(H)/test_exfat_write: tests/exfat_write_test.c $(EXFAT) $(HDR)
 $(H)/test_exfat_big: tests/exfat_big_test.c $(EXFAT) $(HDR)
 $(H)/test_ntfs: tests/ntfs_test.c src/ntfs/ntfs.c $(CPSRC) $(HDR)
+$(H)/test_ntfschk: tests/ntfschk_test.c src/ntfs/ntfs_check.c $(CPSRC) $(HDR)
 $(H)/test_exchk: tests/exchk_test.c src/exfat/exfat_check.c $(EXFAT) $(HDR)
 $(H)/test_exfmt: tests/exfmt_test.c src/exfat/exfat_format.c src/exfat/upcase.c $(HDR)
 $(H)/test_fatchk: tests/fatchk_test.c src/fat/fat_check.c $(CPSRC) $(HDR)
@@ -89,7 +96,7 @@ $(H)/test_bmap: CPPFLAGS += -DOFS_NO_ISO -DOFS_NO_UDF -DOFS_NTFS_MAXSECT=4096 -D
 $(H)/ofimg: tools/ofimg.c src/exfat/exfat_format.c $(EXFAT) $(HDR)
 $(H)/test_fat_write: CPPFLAGS += -DOFS_FAT_MAXSECT=4096
 $(H)/test_exfat_big: CPPFLAGS += -DOFS_EXFAT_MAXSECT=4096
-$(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse: CPPFLAGS += -DOFS_NTFS_MAXSECT=4096
+$(H)/test_ntfs $(H)/test_ntfs_asan $(H)/ofsfuse $(H)/test_ntfschk: CPPFLAGS += -DOFS_NTFS_MAXSECT=4096
 # a host program with 64-bit printf (the library is checked as C90 elsewhere)
 $(H)/test_exfat_big: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
 $(H)/test_recover: CFLAGS := $(subst -std=c90,-std=c99,$(CFLAGS))
