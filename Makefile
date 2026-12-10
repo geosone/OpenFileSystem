@@ -51,7 +51,7 @@ check: all test dos-check
 
 # the longer NTFS tests: random trees through ntfs-3g in all cluster sizes
 # (SEEDS from FIRST), a fragmented $MFT, and FUZZ damaged MFT records and
-# index blocks under AddressSanitizer
+# index blocks under AddressSanitizer (the reader, the check, its repair)
 FIRST ?= 1
 SEEDS ?= 8
 FUZZ  ?= 2000
@@ -62,6 +62,8 @@ ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/ofsfu
 	sh tests/ntfs_image.sh $(BUILD)/ntfs-fuzz 64 4096 >/dev/null
 	python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img $(H)/test_ntfs_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz
 	python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img $(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
+	NTFSCHK_FIX=$(BUILD)/ntfs-fuzz/repair.img python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img \
+		$(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
 
 $(H)/test_ntfschk_asan: tests/ntfschk_test.c src/ntfs/ntfs_check.c $(CPSRC) $(HDR)
 	@mkdir -p $(H)

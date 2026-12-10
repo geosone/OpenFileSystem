@@ -88,16 +88,29 @@ static int first;                            /* the first pass */
 static unsigned shown, ncross, nranges[2];
 static ofs_u32 range_start[2], range_len[2];
 static char text[900], nm1[260], nm2[260];
+/* repairing */
+static ofs_u8 wrec[MAXREC], wbuf[MAXREC], ent[16 + 0x42 + 2 * 255 + 8];
+static int wr, log_done, damaged;            /* damaged: a record not read: lost clusters stay */
+static unsigned mirr_n;
+static struct run logra[MAXRUNS], mirra[1];
+static struct runs logr = { 0, MAXRUNS, logra }, mirrr = { 0, 1, mirra };
+static ofs_u32 ins_k, ins_off;               /* where lookup would put the name */
+static ofs_u8 vinf[16];
+static ofs_u32 vinf_len;
 
 static ofs_u16 rd16(const ofs_u8 *p) { return (ofs_u16)(p[0] | (unsigned)p[1] << 8); }
 static ofs_u32 rd32(const ofs_u8 *p) { return rd16(p) | (ofs_u32)rd16(p + 2) << 16; }
 static ofs_u64 rd64(const ofs_u8 *p) { return rd32(p) | (ofs_u64)rd32(p + 4) << 32; }
+static void wr16(ofs_u8 *p, ofs_u16 x) { p[0] = (ofs_u8)x; p[1] = (ofs_u8)(x >> 8); }
+static void wr32(ofs_u8 *p, ofs_u32 x) { wr16(p, (ofs_u16)x); wr16(p + 2, (ofs_u16)(x >> 16)); }
+static void wr64(ofs_u8 *p, ofs_u64 x) { wr32(p, (ofs_u32)x); wr32(p + 4, (ofs_u32)(x >> 32)); }
 
 static void report(int level, const char *fmt, ...)
 {
     va_list a;
     if (level == OFS_NTFSCHK_ERROR) ++C->errors;
     if (level == OFS_NTFSCHK_WARN) ++C->warnings;
+    if (level == OFS_NTFSCHK_FIXED) ++C->fixed;
     if (level != OFS_NTFSCHK_INFO && ++shown > MAXSHOWN) {
         if (shown == MAXSHOWN + 1) C->msg(C->ctx, OFS_NTFSCHK_INFO, "(further messages only counted)");
         return;
@@ -169,6 +182,134 @@ static int data_read(const struct runs *r, ofs_u32 b0, unsigned n, ofs_u8 *b)
     return 0;
 }
 
+static unsigned attr_at(const ofs_u8 *b, ofs_u32 at, int *bad);
+static int name_is(const ofs_u8 *a, int i30);
+static int rec_load(ofs_u32 no, ofs_u8 *b);
+#define FIRST_ATTR(b, bad) attr_at(b, rd16((b) + 0x14), bad)
+#define NEXT_ATTR(b, at, bad) attr_at(b, (at) + rd32((b) + (at) + 4), bad)
+
+/* ---- writing ---- */
+
+/* repairs of the structure: with a write function, in the first pass */
+static int fixing(void) { return first && wr; }
+
+static int blk_raw_put(ofs_lba lba, const ofs_u8 *b)
+{
+    unsigned sh = dshift - 9;
+    ofs_lba dev = lba >> sh;
+    if (dsec.lba != dev) {
+        dsec.lba = NOBUF;
+        if (C->read(C->dev, C->start + dev, dsec.b)) return -1;
+        dsec.lba = dev;
+    }
+    memcpy(dsec.b + ((unsigned)(lba & ((1u << sh) - 1)) << 9), b, 512);
+    if (C->write(C->dev, C->start + dev, dsec.b)) { dsec.lba = NOBUF; return -1; }
+    return 0;
+}
+
+/* $LogFile emptied (all 0xFF, as mkntfs and ntfs-3g leave it): what it
+   holds would be played again over the repairs by Windows */
+static int log_reset(void)
+{
+    static ofs_u8 fill[512];
+    unsigned i;
+    ofs_u32 b;
+    ofs_lba lba;
+    memset(fill, 0xFF, sizeof(fill));
+    for (i = 0; i < logr.n; ++i)
+        for (b = 0; b < logr.r[i].len << cshift; ++b) {
+            if (logr.r[i].lcn == NONE) break;
+            lba = ((ofs_lba)logr.r[i].lcn << cshift) + b;
+            if (blk_raw_put(lba, fill)) return -1;
+        }
+    return 0;
+}
+
+/* block lba (512 bytes) of the volume from b ($LogFile emptied first) */
+static int blk_put(ofs_lba lba, const ofs_u8 *b)
+{
+    if (!log_done) {
+        log_done = 1;
+        if (log_reset()) return -1;
+    }
+    return blk_raw_put(lba, b);
+}
+
+/* n blocks of the data of r from block b0 (not into a hole) */
+static int data_put(const struct runs *r, ofs_u32 b0, unsigned n, const ofs_u8 *b)
+{
+    unsigned i;
+    ofs_lba lba;
+    for (i = 0; i < n; ++i, b += 512)
+        if (run_blk(r, b0 + i, &lba) || lba == NOBUF || blk_put(lba, b)) return -1;
+    return 0;
+}
+
+/* a record or index block of size bytes (fixed up in b) sealed with the
+   next update sequence number into wbuf */
+static int seal(ofs_u8 *b, unsigned size)
+{
+    unsigned ofs = rd16(b + 4), cnt = rd16(b + 6), i;
+    ofs_u16 usn = (ofs_u16)(rd16(b + ofs) + 1);
+    if (cnt != size / 512 + 1 || ofs + 2 * cnt > 512) return -1;
+    if (!usn || usn == 0xFFFF) usn = 1;
+    wr16(b + ofs, usn);
+    memcpy(wbuf, b, size);
+    for (i = 1; i < cnt; ++i) {
+        wbuf[ofs + 2 * i] = b[i * 512 - 2];
+        wbuf[ofs + 2 * i + 1] = b[i * 512 - 1];
+        wr16(wbuf + i * 512 - 2, usn);
+    }
+    return 0;
+}
+
+/* record no from b (fixed up; stays so), and its copy in $MFTMirr */
+static int rec_write(ofs_u32 no, ofs_u8 *b)
+{
+    unsigned n = (unsigned)(rs / 512);
+    ofs_u32 b0 = (ofs_u32)((ofs_u64)no * rs >> 9);
+    if (seal(b, (unsigned)rs) || data_put(&mftr, b0, n, wbuf)) return -1;
+    return no < mirr_n ? data_put(&mirrr, b0, n, wbuf) : 0;
+}
+
+/* the bits from .. from+len-1 of a bitmap (runs r, size bytes) on or off */
+static int bits_put(const struct runs *r, ofs_u64 size, ofs_u32 from, ofs_u32 len, int on, struct bcache *c)
+{
+    ofs_u32 no, b;
+    for (no = from; no - from < len; ) {
+        b = no >> 12;
+        if ((ofs_u64)(no >> 3) >= size) return -1;
+        if (c->blk != b) {
+            c->blk = NONE;
+            if (data_read(r, b, 1, c->b)) return -1;
+            c->blk = b;
+        }
+        for (; no - from < len && no >> 12 == b; ++no)
+            if (on) c->b[(no >> 3) & 511] |= (ofs_u8)(1 << (no & 7));
+            else c->b[(no >> 3) & 511] &= (ofs_u8)~(1 << (no & 7));
+        if (data_put(r, b, 1, c->b)) { c->blk = NONE; return -1; }
+    }
+    return 0;
+}
+
+/* a resident attribute's value (type, $I30 or no name) of record no
+   overwritten with len bytes of the same length */
+static int res_store(ofs_u32 no, ofs_u32 type, int i30, const ofs_u8 *val, ofs_u32 len)
+{
+    unsigned at;
+    int bad;
+    ofs_u8 *a;
+    if (rec_load(no, wrec)) return -1;
+    for (at = FIRST_ATTR(wrec, &bad); at; at = NEXT_ATTR(wrec, at, &bad)) {
+        a = wrec + at;
+        if (rd32(a) == type && !a[8] && name_is(a, i30) && rd32(a + 0x10) == len) {
+            memcpy(a + rd16(a + 0x14), val, len);
+            return rec_write(no, wrec);
+        }
+    }
+    return -1;
+}
+
 /* the update sequence fixups of a record or index block */
 static int fixup(ofs_u8 *b, unsigned size)
 {
@@ -214,9 +355,6 @@ static unsigned attr_at(const ofs_u8 *b, ofs_u32 at, int *bad)
     if (a[9] && rd16(a + 0x0A) + 2UL * a[9] > len) { *bad = 1; return 0; }
     return (unsigned)at;
 }
-#define FIRST_ATTR(b, bad) attr_at(b, rd16((b) + 0x14), bad)
-#define NEXT_ATTR(b, at, bad) attr_at(b, (at) + rd32((b) + (at) + 4), bad)
-
 static int is_i30(const ofs_u8 *nm, unsigned n)
 {
     return n == 4 && !memcmp(nm, "$\0I\0" "3\0" "0\0", 8);
@@ -477,6 +615,7 @@ static int lookup(ofs_u32 d, const ofs_u8 *nm, unsigned n, unsigned ns, ofs_u64 
     const ofs_u8 *h, *p, *k;
     ofs_u32 size = 0, ef, elen;
     unsigned depth;
+    ofs_u32 cur = NONE;
     int r = load_dir(d);
     if (r) return r > 0 ? 2 : -1;
     h = rootv + 16;
@@ -495,13 +634,87 @@ static int lookup(ofs_u32 d, const ofs_u8 *nm, unsigned n, unsigned ns, ofs_u64 
                 if (r > 0 || (!r && k[0x41] != ns)) continue;
                 if (!r) { *ref = rd64(p); return 0; }
             }
-            if (!(ef & 1)) return 1;
-            if (load_block(d, block_of(rd64(p + elen - 8)))) return -1;
+            if (!(ef & 1)) {
+                ins_k = cur;
+                ins_off = (ofs_u32)(p - h);
+                return 1;
+            }
+            cur = block_of(rd64(p + elen - 8));
+            if (load_block(d, cur)) return -1;
             h = idx + 0x18;
             size = isize - 0x18;
             break;
         }
     }
+    return -1;
+}
+
+/* directory d's $INDEX_ROOT from rootv (root_len bytes: it may have grown
+   or shrunk; the record's attributes after it move) */
+static int root_store(ofs_u32 d)
+{
+    unsigned at;
+    int bad;
+    ofs_u8 *a;
+    ofs_u32 used, olen, nlen;
+    if (rec_load(d, wrec)) return -1;
+    for (at = FIRST_ATTR(wrec, &bad); at; at = NEXT_ATTR(wrec, at, &bad)) {
+        a = wrec + at;
+        if (rd32(a) != T_IROOT || a[8] || !name_is(a, 1)) continue;
+        used = rd32(wrec + 0x18);
+        olen = rd32(a + 4);
+        nlen = (rd16(a + 0x14) + root_len + 7) & ~7UL;
+        if (used - olen + nlen > rd32(wrec + 0x1C) || used - olen + nlen > rs) return -1;
+        memmove(a + nlen, a + olen, used - at - olen);
+        wr32(a + 4, nlen);
+        wr32(a + 0x10, root_len);
+        wr32(wrec + 0x18, used - olen + nlen);
+        memcpy(a + rd16(a + 0x14), rootv, root_len);
+        return rec_write(d, wrec);
+    }
+    return -1;
+}
+
+/* the index node k (NONE: the root) of directory d back to the disk */
+static int node_write(ofs_u32 d, ofs_u32 k)
+{
+    if (k == NONE) return root_store(d);
+    if (idx_dir != d || idx_k != k || seal(idx, (unsigned)isize)) return -1;
+    return data_put(&iar, (ofs_u32)((ofs_u64)k * isize >> 9), (unsigned)(isize / 512), wbuf);
+}
+
+/* entry p (elen bytes) out of the leaf node h (k, NONE: the root) */
+static int entry_remove(ofs_u32 d, ofs_u32 k, ofs_u8 *h, ofs_u8 *p, ofs_u32 elen)
+{
+    ofs_u32 used = rd32(h + 4);
+    memmove(p, p + elen, (size_t)(h + used - (p + elen)));
+    wr32(h + 4, used - elen);
+    if (k == NONE) {
+        wr32(h + 8, rd32(h + 8) - elen);
+        root_len -= elen;
+    }
+    if (!node_write(d, k)) return 0;
+    root_dir = idx_dir = NONE;           /* read again as it is on the disk */
+    return -1;
+}
+
+/* the entry in ent (elen bytes) into the leaf node lookup found (ins_k,
+   ins_off) of directory d, where it has room */
+static int entry_insert(ofs_u32 d, ofs_u32 elen)
+{
+    ofs_u8 *h = ins_k == NONE ? rootv + 16 : idx + 0x18;
+    ofs_u32 used = rd32(h + 4);
+    if (ins_k == NONE ? root_len + elen > sizeof(rootv) : used + elen > rd32(h + 8)) return -1;
+    if (ins_k != NONE && (idx_dir != d || idx_k != ins_k)) return -1;
+    memmove(h + ins_off + elen, h + ins_off, used - ins_off);
+    memcpy(h + ins_off, ent, elen);
+    wr32(h + 4, used + elen);
+    if (ins_k == NONE) {
+        wr32(h + 8, rd32(h + 8) + elen);
+        root_len += elen;
+    }
+    if (!node_write(d, ins_k)) return 0;
+    root_dir = idx_dir = NONE;
     return -1;
 }
 
@@ -537,58 +750,91 @@ static int has_fname(ofs_u32 no, ofs_u32 d, const ofs_u8 *nm, unsigned n, unsign
     return 0;
 }
 
-/* the data size of record rec2's unnamed $DATA in the record itself: 1 and *size, else 0 */
-static int data_size(ofs_u64 *size)
+/* the sizes of record b's unnamed $DATA in the record itself: 1 and
+   *size, *alloc (as an index entry repeats them), else 0 */
+static int data_size(const ofs_u8 *b, ofs_u64 *size, ofs_u64 *alloc)
 {
     unsigned at;
     int bad;
     const ofs_u8 *a;
-    for (at = FIRST_ATTR(rec2, &bad); at; at = NEXT_ATTR(rec2, at, &bad)) {
-        a = rec2 + at;
+    for (at = FIRST_ATTR(b, &bad); at; at = NEXT_ATTR(b, at, &bad)) {
+        a = b + at;
         if (rd32(a) != T_DATA || a[9]) continue;
-        if (!a[8]) { *size = rd32(a + 0x10); return 1; }
-        if (!rd64(a + 0x10)) { *size = rd64(a + 0x30); return 1; }
+        if (!a[8]) { *size = rd32(a + 0x10); *alloc = (*size + 7) & ~(ofs_u64)7; return 1; }
+        if (!rd64(a + 0x10)) { *size = rd64(a + 0x30); *alloc = rd64(a + 0x28); return 1; }
     }
     return 0;
 }
 
-/* an entry (not the last) of directory d's index */
-static void entry_check(ofs_u32 d, const ofs_u8 *p, const char *where)
+/* an entry (not the last) p of directory d's index node h (k, NONE: the
+   root): 1 when the repair took it out (the next one is at p now) */
+static int entry_check(ofs_u32 d, ofs_u32 k, ofs_u8 *h, ofs_u8 *p, const char *where)
 {
-    const ofs_u8 *k = p + 16;
-    ofs_u64 ref = rd64(p), size;
+    ofs_u8 *key = p + 16;
+    ofs_u64 ref = rd64(p), size, alloc;
     ofs_u32 no = (ofs_u32)ref;
     unsigned n, seq = (unsigned)(ref >> 48);
-    int r;
-    if (rd16(p + 10) < 0x42 || 0x42 + 2UL * k[0x40] > rd16(p + 10) || 16UL + rd16(p + 10) > rd16(p + 8)) {
+    int r, out = 0;
+    const char *what = 0;
+    if (rd16(p + 10) < 0x42 || 0x42 + 2UL * key[0x40] > rd16(p + 10) || 16UL + rd16(p + 10) > rd16(p + 8)) {
         report(OFS_NTFSCHK_ERROR, "Directory %lu %s: an entry's key is damaged", (unsigned long)d, where);
-        return;
+        return 0;
     }
-    n = k[0x40];
-    if (have_last && name_cmp(last, last_len, k + 0x42, n) >= 0)
+    n = key[0x40];
+    if (have_last && name_cmp(last, last_len, key + 0x42, n) >= 0)
         report(OFS_NTFSCHK_ERROR, "Directory %lu %s: \"%s\" is not in order after \"%s\"", (unsigned long)d, where,
-               name_of(k + 0x42, n, nm1), name_of(last, last_len, nm2));
-    memcpy(last, k + 0x42, 2 * n);
+               name_of(key + 0x42, n, nm1), name_of(last, last_len, nm2));
+    memcpy(last, key + 0x42, 2 * n);
     last_len = n;
     have_last = 1;
-    if (no < 16 && !(ref >> 32 & 0xFFFF)) return;       /* the system files */
-    name_of(k + 0x42, n, nm1);
-    if ((ref >> 32 & 0xFFFF) || (r = rec_load(no, rec2)) != 0) {
-        report(OFS_NTFSCHK_ERROR, "Directory %lu: \"%s\" names record %lu, not in use", (unsigned long)d, nm1,
-               (unsigned long)no);
-        return;
-    }
-    if (rd16(rec2 + 0x10) != seq) {
+    if (no < 16 && !(ref >> 32 & 0xFFFF)) return 0;     /* the system files */
+    name_of(key + 0x42, n, nm1);
+    r = ref >> 32 & 0xFFFF ? 1 : rec_load(no, rec2);
+    if (r) {
+        report(OFS_NTFSCHK_ERROR, "Directory %lu: \"%s\" names record %lu, %s", (unsigned long)d, nm1,
+               (unsigned long)no, r > 0 ? "not in use" : "a damaged one");
+        if (r > 0) out = 1;
+    } else if (rd16(rec2 + 0x10) != seq) {
         report(OFS_NTFSCHK_ERROR, "Directory %lu: \"%s\" names record %lu with sequence number %u, it has %u",
                (unsigned long)d, nm1, (unsigned long)no, seq, (unsigned)rd16(rec2 + 0x10));
-        return;
-    }
-    if (!(rd16(rec2 + 0x16) & 2) && data_size(&size) && size != rd64(k + 0x30))
-        report(OFS_NTFSCHK_ERROR, "Directory %lu: the entry \"%s\" has the size %lu, the file %lu", (unsigned long)d,
-               nm1, (unsigned long)rd64(k + 0x30), (unsigned long)size);
-    if (!has_fname(no, d, k + 0x42, n, k[0x41]))
+        if (!has_fname(no, d, key + 0x42, n, key[0x41])) out = 1;
+        else if (fixing()) {
+            wr16(p + 6, rd16(rec2 + 0x10));
+            if (!node_write(d, k)) report(OFS_NTFSCHK_FIXED, "the sequence number set");
+        }
+    } else if (!has_fname(no, d, key + 0x42, n, key[0x41])) {
         report(OFS_NTFSCHK_ERROR, "Directory %lu: record %lu has no $FILE_NAME \"%s\"", (unsigned long)d,
                (unsigned long)no, nm1);
+        out = 1;
+    } else if (!(rd16(rec2 + 0x16) & 2) && data_size(rec2, &size, &alloc) && size != rd64(key + 0x30)) {
+        report(OFS_NTFSCHK_ERROR, "Directory %lu: the entry \"%s\" has the size %lu, the file %lu", (unsigned long)d,
+               nm1, (unsigned long)rd64(key + 0x30), (unsigned long)size);
+        if (fixing()) {
+            wr64(key + 0x28, alloc);
+            wr64(key + 0x30, size);
+            if (!node_write(d, k)) report(OFS_NTFSCHK_FIXED, "the size set");
+        }
+    }
+    if (!out || !fixing()) return 0;
+    if (h[12] & 1) what = "not taken out: a node with children";
+    else if (entry_remove(d, k, h, p, rd16(p + 8))) what = "not taken out: a write error";
+    if (what) {
+        report(OFS_NTFSCHK_INFO, "  (%s)", what);
+        return 0;
+    }
+    report(OFS_NTFSCHK_FIXED, "the entry taken out");
+    return 1;
+}
+
+/* the bit of index block k in directory d's index $BITMAP (in dbm) set or cleared */
+static void dbm_put(ofs_u32 d, ofs_u32 k, int on, struct attr *o)
+{
+    int r;
+    if (on) dbm[k >> 3] |= (ofs_u8)(1 << (k & 7));
+    else dbm[k >> 3] &= (ofs_u8)~(1 << (k & 7));
+    if (o->resident) r = o->vlen == dbm_len ? res_store(d, T_BITMAP, 1, dbm, dbm_len) : -1;
+    else r = data_put(&dbmr, k >> 12, 1, dbm + (k >> 12 << 9));
+    if (!r) report(OFS_NTFSCHK_FIXED, "the bit %s", on ? "set" : "cleared");
 }
 
 /* the whole index of directory d, in order */
@@ -596,7 +842,7 @@ static void dir_walk(ofs_u32 d)
 {
     struct { ofs_u32 k; ofs_u32 pos; int down; } st[MAXDEPTH + 1];
     struct attr o;
-    const ofs_u8 *h, *p;
+    ofs_u8 *h, *p;
     ofs_u32 ef, elen, k, nblk, i;
     ofs_u64 vcn;
     char where[24];
@@ -634,6 +880,7 @@ static void dir_walk(ofs_u32 d)
     }
     while (sp >= 0) {
         if (st[sp].k == NONE) {
+            if (load_dir(d)) break;
             h = rootv + 16;
             strcpy(where, "root");
         } else {
@@ -671,9 +918,11 @@ static void dir_walk(ofs_u32 d)
                            (unsigned long)k);
                 else {
                     if (k < SEENMAX) seen[k >> 3] |= (ofs_u8)(1 << (k & 7));
-                    if (!(k >> 3 < dbm_len && dbm[k >> 3] >> (k & 7) & 1))
+                    if (!(k >> 3 < dbm_len && dbm[k >> 3] >> (k & 7) & 1)) {
                         report(OFS_NTFSCHK_ERROR, "Directory %lu: block %lu is not in use by the index $BITMAP",
                                (unsigned long)d, (unsigned long)k);
+                        if (fixing() && k >> 3 < dbm_len) dbm_put(d, k, 1, &o);
+                    }
                     r = load_block(d, k);
                     if (r)
                         report(OFS_NTFSCHK_ERROR, "Directory %lu: block %lu %s", (unsigned long)d, (unsigned long)k,
@@ -697,16 +946,23 @@ static void dir_walk(ofs_u32 d)
             }
         }
         if (ef & 2) { --sp; continue; }
-        entry_check(d, p, where);
+        if (entry_check(d, st[sp].k, h, p, where)) {
+            st[sp].down = 0;            /* the next entry is where it was */
+            if (st[sp].k != NONE && load_block(d, st[sp].k)) --sp;
+            else if (st[sp].k == NONE && load_dir(d)) break;
+            continue;
+        }
         st[sp].pos += elen;
         st[sp].down = 0;
     }
     /* blocks in use that no entry reaches */
     nblk = (ofs_u32)(ia_size / isize);
     for (i = 0; i < nblk && i < SEENMAX && i >> 3 < dbm_len; ++i)
-        if (dbm[i >> 3] >> (i & 7) & 1 && !(seen[i >> 3] >> (i & 7) & 1))
+        if (dbm[i >> 3] >> (i & 7) & 1 && !(seen[i >> 3] >> (i & 7) & 1)) {
             report(OFS_NTFSCHK_ERROR, "Directory %lu: block %lu is in use, no entry reaches it", (unsigned long)d,
                    (unsigned long)i);
+            if (fixing()) dbm_put(d, i, 0, &o);
+        }
 }
 
 /* ---- records ---- */
@@ -732,19 +988,20 @@ static void mark_run(ofs_u32 no, ofs_u32 lcn, ofs_u32 len)
 }
 
 /* a non-resident attribute a of record no (base: its base record, 0 itself) */
-static void nonres_check(ofs_u32 no, ofs_u32 base, int listed, const ofs_u8 *a)
+static int nonres_check(ofs_u32 no, ofs_u32 base, int listed, ofs_u8 *a)
 {
     struct rit it;
     struct run r;
     ofs_u64 n = 0, lowest = rd64(a + 0x10), highest = rd64(a + 0x18), alloc, size, init;
     unsigned long type = (unsigned long)rd32(a);
-    int k;
+    int k, dirty = 0;
     rit_start(&it, a);
     while ((k = rit_next(&it, &r)) > 0) {
         n += r.len;
         if (r.lcn != NONE) mark_run(no, r.lcn, r.len);
     }
-    if (!first) return;
+    if (k < 0 || it.out) damaged = 1;    /* clusters of it are not known */
+    if (!first) return 0;
     if (k < 0) report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: its runlist is damaged", (unsigned long)no, type);
     if (it.out)
         report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: %u runs past the end of the volume", (unsigned long)no,
@@ -752,17 +1009,31 @@ static void nonres_check(ofs_u32 no, ofs_u32 base, int listed, const ofs_u8 *a)
     if (n && highest != lowest + n - 1)
         report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: its runs end at VCN %lu, the highest VCN is %lu",
                (unsigned long)no, type, (unsigned long)(lowest + n - 1), (unsigned long)highest);
-    if (lowest) return;
+    if (lowest) return 0;
     alloc = rd64(a + 0x28);
     size = rd64(a + 0x30);
     init = rd64(a + 0x38);
-    if (size > alloc || init > size)
-        report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: sizes %lu (allocated), %lu, %lu (initialized)",
-               (unsigned long)no, type, (unsigned long)alloc, (unsigned long)size, (unsigned long)init);
     /* in one extent: allocated = its clusters (compressed ones by units) */
-    if (!base && !listed && !(rd16(a + 0x0C) & 0xFF) && alloc != (highest + 1) * cb)
+    if (!base && !listed && !(rd16(a + 0x0C) & 0xFF) && alloc != (highest + 1) * cb && k >= 0) {
         report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: %lu bytes allocated, the highest VCN %lu",
                (unsigned long)no, type, (unsigned long)alloc, (unsigned long)highest);
+        if (fixing() && (highest + 1) * cb >= size) {
+            alloc = (highest + 1) * cb;
+            wr64(a + 0x28, alloc);
+            report(OFS_NTFSCHK_FIXED, "the allocated size set");
+            dirty = 1;
+        }
+    }
+    if (size > alloc || init > size) {
+        report(OFS_NTFSCHK_ERROR, "Record %lu attribute %#lx: sizes %lu (allocated), %lu, %lu (initialized)",
+               (unsigned long)no, type, (unsigned long)alloc, (unsigned long)size, (unsigned long)init);
+        if (fixing() && size <= alloc) {
+            wr64(a + 0x38, size);
+            report(OFS_NTFSCHK_FIXED, "the initialized size set");
+            dirty = 1;
+        }
+    }
+    return dirty;
 }
 
 /* list entries e and g are of one attribute (type and name) */
@@ -810,6 +1081,29 @@ static void extents_check(ofs_u32 no)
     }
 }
 
+/* the entry of the $FILE_NAME v (len bytes) of base record no into its
+   directory d, where lookup found its place (rec: the record) */
+static void fname_insert(ofs_u32 no, ofs_u32 owner, ofs_u32 d, const ofs_u8 *v, ofs_u32 len)
+{
+    ofs_u32 elen = (16 + len + 7) & ~7UL;
+    ofs_u64 size, alloc;
+    if (owner != no || 16 + len > sizeof(ent)) {
+        report(OFS_NTFSCHK_INFO, "  (no entry made: the name is in an extension record)");
+        return;
+    }
+    memset(ent, 0, sizeof(ent));
+    wr64(ent, (ofs_u64)no | (ofs_u64)rd16(rec + 0x10) << 48);
+    wr16(ent + 8, (ofs_u16)elen);
+    wr16(ent + 10, (ofs_u16)len);
+    memcpy(ent + 16, v, len);
+    if (!(rd16(rec + 0x16) & 2) && data_size(rec, &size, &alloc)) {
+        wr64(ent + 16 + 0x28, alloc);
+        wr64(ent + 16 + 0x30, size);
+    }
+    if (entry_insert(d, elen)) report(OFS_NTFSCHK_INFO, "  (no entry made: no room in its index node)");
+    else report(OFS_NTFSCHK_FIXED, "the entry made");
+}
+
 /* every $FILE_NAME of record no has its entry in its directory */
 static void fname_check(ofs_u32 no, ofs_u32 owner, const ofs_u8 *a)
 {
@@ -826,12 +1120,26 @@ static void fname_check(ofs_u32 no, ofs_u32 owner, const ofs_u8 *a)
     if (r == 2)
         report(OFS_NTFSCHK_ERROR, "Record %lu (\"%s\"): its directory, record %lu, is no directory",
                (unsigned long)no, nm2, (unsigned long)d);
-    else if (r == 1)
+    else if (r == 1) {
         report(OFS_NTFSCHK_ERROR, "Record %lu: no entry of directory %lu names \"%s\"", (unsigned long)no,
                (unsigned long)d, nm2);
+        if (fixing()) fname_insert(no, owner, d, v, rd32(a + 0x10));
+    }
     else if (!r && (ofs_u32)ref != owner)
         report(OFS_NTFSCHK_ERROR, "Record %lu: \"%s\" in directory %lu names record %lu", (unsigned long)no, nm2,
                (unsigned long)d, (unsigned long)(ofs_u32)ref);
+}
+
+/* record no's bit in $MFT's $BITMAP */
+static void mbm_put(ofs_u32 no, int on)
+{
+    int r;
+    if (mbm_res) {
+        if (on) mbmv[no >> 3] |= (ofs_u8)(1 << (no & 7));
+        else mbmv[no >> 3] &= (ofs_u8)~(1 << (no & 7));
+        r = res_store(0, T_BITMAP, 0, mbmv, mbm_len);
+    } else r = bits_put(&mbmr, mbm_size, no, 1, on, &mbc);
+    if (!r) report(OFS_NTFSCHK_FIXED, "the bit %s", on ? "set" : "cleared");
 }
 
 static void record_check(ofs_u32 no)
@@ -839,8 +1147,9 @@ static void record_check(ofs_u32 no)
     const ofs_u8 *a, *l;
     ofs_u32 base;
     unsigned at;
-    int r, bad, inbm, root = 0;
+    int r, bad, inbm, root = 0, dirty = 0;
     if ((r = rec_raw(no, rec)) != 0) {
+        damaged = 1;
         if (first)
             report(OFS_NTFSCHK_ERROR, "Record %lu %s", (unsigned long)no,
                    r == -2 ? "cannot be read" : "is outside $MFT's runs");
@@ -848,23 +1157,29 @@ static void record_check(ofs_u32 no)
     }
     inbm = mbm_bit(no);
     if (memcmp(rec, "FILE", 4) || !(rd16(rec + 0x16) & 1)) {
-        if (first && inbm && no >= 24)
+        if (first && inbm && no >= 24) {
             report(OFS_NTFSCHK_ERROR, "Record %lu is not in use, its bit in $MFT's $BITMAP is on", (unsigned long)no);
+            if (fixing()) mbm_put(no, 0);
+        }
         return;
     }
     if (fixup(rec, (unsigned)rs)) {
+        damaged = 1;
         if (first) report(OFS_NTFSCHK_ERROR, "Record %lu: its update sequence is damaged", (unsigned long)no);
         return;
     }
     if (rd32(rec + 0x18) > rs || rd16(rec + 0x14) + 8UL > rd32(rec + 0x18)) {
+        damaged = 1;
         if (first) report(OFS_NTFSCHK_ERROR, "Record %lu: its header is damaged", (unsigned long)no);
         return;
     }
     base = (ofs_u32)rd64(rec + 0x20);
     if (first) {
         ++C->records;
-        if (!inbm)
+        if (!inbm) {
             report(OFS_NTFSCHK_ERROR, "Record %lu is in use, its bit in $MFT's $BITMAP is off", (unsigned long)no);
+            if (fixing()) mbm_put(no, 1);
+        }
         if (!base && no >= 16) {
             if (rd16(rec + 0x16) & 2) ++C->dirs;
             else ++C->files;
@@ -873,11 +1188,13 @@ static void record_check(ofs_u32 no)
     l = list_of(rec);
     for (at = FIRST_ATTR(rec, &bad); at; at = NEXT_ATTR(rec, at, &bad)) {
         a = rec + at;
-        if (a[8]) nonres_check(no, base, l != 0, a);
+        if (a[8]) dirty |= nonres_check(no, base, l != 0, rec + at);
         else if (first && rd32(a) == T_FNAME && no >= 16) fname_check(no, base ? base : no, a);
         else if (rd32(a) == T_IROOT && name_is(a, 1) && !base) root = 1;
     }
+    if (bad) damaged = 1;
     if (bad && first) report(OFS_NTFSCHK_ERROR, "Record %lu: an attribute is damaged", (unsigned long)no);
+    if (dirty && rec_write(no, rec)) report(OFS_NTFSCHK_ERROR, "Record %lu cannot be written", (unsigned long)no);
     if (!first) return;
     if (l && !base) {
         if (read_list(l)) report(OFS_NTFSCHK_ERROR, "Record %lu: its attribute list cannot be read", (unsigned long)no);
@@ -889,12 +1206,19 @@ static void record_check(ofs_u32 no)
 /* the window's clusters against $Bitmap */
 static void flush_range(int kind)
 {
+    int shown_now;
     if (!range_len[kind]) return;
-    if (++nranges[kind] <= MAXRANGE)
+    shown_now = ++nranges[kind] <= MAXRANGE;
+    if (shown_now)
         report(OFS_NTFSCHK_ERROR, kind ? "Clusters %lu-%lu are used, but free in $Bitmap"
                                        : "Clusters %lu-%lu are set in $Bitmap, but used by nothing",
                (unsigned long)range_start[kind], (unsigned long)(range_start[kind] + range_len[kind] - 1));
     else ++C->errors;
+    if (wr && (kind || !damaged) && !bits_put(&bmr, bm_size, range_start[kind], range_len[kind], kind, &bmc)) {
+        if (shown_now) report(OFS_NTFSCHK_FIXED, kind ? "marked used" : "marked free");
+        else ++C->fixed;
+    } else if (wr && !kind && shown_now)
+        report(OFS_NTFSCHK_INFO, "  (not freed: a record could not be read, they may be its)");
     range_len[kind] = 0;
 }
 
@@ -925,17 +1249,58 @@ static void compare(void)
 
 /* ---- the volume ---- */
 
+/* Windows hibernated on the volume: hiberfil.sys in the root begins with
+   "hibr" or "wake" (as ntfs-3g's check takes it) */
+static int hibernated(void)
+{
+    static const char name[] = "hiberfil.sys";
+    static const unsigned ns[4] = { 1, 3, 2, 3 };
+    ofs_u8 nm[24];
+    struct attr o;
+    ofs_u64 ref;
+    unsigned i, j;
+    for (j = 0; j < 4; ++j) {
+        for (i = 0; i < 12; ++i)
+            wr16(nm + 2 * i, (ofs_u16)(j < 2 ? name[i] : name[i] >= 'a' && name[i] <= 'z' ? name[i] - 32 : name[i]));
+        if (lookup(OFS_NTFS_ROOT, nm, 12, ns[j], &ref)) continue;
+        memset(&o, 0, sizeof(o));
+        o.rs = &tmpr;
+        if (collect((ofs_u32)ref, T_DATA, 0, &o) || o.resident || o.over || data_read(&tmpr, 0, 1, rec2)) return 0;
+        for (i = 0; i < 4; ++i) rec2[i] = (ofs_u8)(rec2[i] | 0x20);
+        return !memcmp(rec2, "hibr", 4) || !memcmp(rec2, "wake", 4);
+    }
+    return 0;
+}
+
+/* repairing allowed: NTFS 3.x, not hibernated, $LogFile's runs known */
+static void repair_setup(void)
+{
+    struct attr o;
+    const char *why = 0;
+    memset(&o, 0, sizeof(o));
+    o.rs = &logr;
+    if (C->major != 3) why = "an NTFS other than 3.x";
+    else if (hibernated()) why = "Windows is hibernated on it";
+    else if (collect(2, T_DATA, 0, &o) || o.resident || o.over) why = "$LogFile is not readable";
+    if (!why) return;
+    wr = 0;
+    report(OFS_NTFSCHK_WARN, "Not repaired: %s", why);
+}
+
 int ofs_ntfschk_run(struct ofs_ntfschk *c)
 {
     struct attr o;
     const ofs_u8 *a, *l, *e;
-    ofs_u8 vinf[16];
     unsigned at, p, spc, n, i;
     ofs_u32 bps, no;
     int bad;
     ofs_s8 s;
 
     C = c;
+    c->fixed = 0;
+    wr = c->write != 0;
+    log_done = damaged = 0;
+    vinf_len = 0;
     c->errors = c->warnings = c->used = c->free = c->lost = c->unmarked = c->cross = 0;
     c->records = c->files = c->dirs = 0;
     c->vflags = 0;
@@ -1054,25 +1419,40 @@ int ofs_ntfschk_run(struct ofs_ntfschk *c)
         c->major = vinf[8];
         c->minor = vinf[9];
         c->vflags = rd16(vinf + 10);
+        vinf_len = o.vlen;
         report(OFS_NTFSCHK_INFO, "NTFS %u.%u, %lu clusters of %lu bytes, %lu MFT records", (unsigned)c->major,
                (unsigned)c->minor, (unsigned long)nclu, (unsigned long)cb, (unsigned long)nrec);
         if (c->vflags & 1) report(OFS_NTFSCHK_WARN, "The volume is marked dirty");
     }
+    if (wr) repair_setup();
 
     /* the backup boot sector and $MFTMirr */
-    if (c->read(c->dev, c->start + (ofs_lba)totsec, bak))
+    bad = 0;
+    if (c->read(c->dev, c->start + (ofs_lba)totsec, bak)) {
         report(OFS_NTFSCHK_WARN, "The backup boot sector cannot be read");
-    else if (memcmp(boot, bak, 512))
+        bad = 1;
+    } else if (memcmp(boot, bak, 1UL << dshift)) {
         report(OFS_NTFSCHK_WARN, "The backup boot sector differs from the boot sector");
+        bad = 1;
+    }
+    if (bad && wr && !c->write(c->dev, c->start + (ofs_lba)totsec, boot))
+        report(OFS_NTFSCHK_FIXED, "the backup written anew");
     n = cb <= 4 * rs ? 4 : (unsigned)(cb / rs);
-    tmpr.n = 1;
-    tmpr.r[0].vcn = 0;
-    tmpr.r[0].len = (n * rs + cb - 1) / cb;
-    tmpr.r[0].lcn = mirr_lcn;
-    for (i = 0; i < n && i < nrec; ++i) {
+    mirr_n = n < nrec ? n : (unsigned)nrec;
+    mirrr.n = 1;
+    mirra[0].vcn = 0;
+    mirra[0].len = (n * rs + cb - 1) / cb;
+    mirra[0].lcn = mirr_lcn;
+    for (i = 0; i < mirr_n; ++i) {
         if (rec_raw(i, rec)) break;
-        if (data_read(&tmpr, (ofs_u32)((ofs_u64)i * rs >> 9), (unsigned)(rs / 512), rec2) || memcmp(rec, rec2, rs)) {
+        if (data_read(&mirrr, (ofs_u32)((ofs_u64)i * rs >> 9), (unsigned)(rs / 512), rec2) || memcmp(rec, rec2, rs)) {
             report(OFS_NTFSCHK_ERROR, "$MFTMirr is not the first %u records of $MFT (record %u)", n, i);
+            if (wr) {
+                for (i = 0; i < mirr_n; ++i)
+                    if (rec_raw(i, rec) || data_put(&mirrr, (ofs_u32)((ofs_u64)i * rs >> 9), (unsigned)(rs / 512), rec))
+                        break;
+                if (i == mirr_n) report(OFS_NTFSCHK_FIXED, "$MFTMirr written anew");
+            }
             break;
         }
     }
@@ -1086,6 +1466,14 @@ int ofs_ntfschk_run(struct ofs_ntfschk *c)
         compare();
         if (hi >= nclu) break;
         lo = hi;
+    }
+    /* all repaired, or nothing wrong: the volume is clean */
+    if (wr && (c->vflags & 1) && c->errors == c->fixed && vinf_len) {
+        vinf[10] &= (ofs_u8)~1;
+        if (!res_store(3, T_VOLINF, 0, vinf, vinf_len)) {
+            c->vflags &= (ofs_u16)~1;
+            report(OFS_NTFSCHK_FIXED, "The volume is no longer marked dirty");
+        }
     }
     if (ncross > MAXRANGE) report(OFS_NTFSCHK_INFO, "%lu clusters are used twice in all", (unsigned long)c->cross);
     if (nranges[0] > MAXRANGE)

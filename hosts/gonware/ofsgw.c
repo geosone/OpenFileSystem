@@ -137,7 +137,11 @@ static int mount(struct volume *v)
 	v->u.priv = &s->vol;
 	v->type = s->vol.type;
 	v->dirty = s->vol.dirty; /* not cleanly unmounted: checked first */
-	if (!(s->vol.caps & OFS_CAP_WRITE))
+	/* a core that does not write the volume makes it read-only -- unless
+	   it is dirty on a writable disk (NTFS refuses a dirty volume): the
+	   volume layer keeps a dirty one unwritten anyway, and the check
+	   (OFSCK, which writes its sectors) must be able to repair it */
+	if (!(s->vol.caps & OFS_CAP_WRITE) && !(s->vol.dirty && host.write))
 		v->read_only = 1;
 	label(v, &s->vol);
 	return FS_OK;

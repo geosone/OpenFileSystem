@@ -20,12 +20,22 @@
      agreeing (lost: set but used by none; unmarked: used but free).
    The clusters in use are kept in a bit window of the caller; a volume
    with more clusters than the window is checked in several passes.
-   Reporting only so far: the repair comes with the next stage. */
+   With a write function it repairs what can be repaired: the bits of
+   $Bitmap, of $MFT's $BITMAP and of an index $BITMAP, $MFTMirr and the
+   backup boot sector, sizes in index entries and attributes, entries
+   naming a record not in use (out of a leaf) or with a wrong sequence
+   number, a name without its entry (into a leaf with room), and at last
+   the dirty flag.  $LogFile is emptied before the first change, as
+   ntfs.c does.  Not repaired: clusters used twice, the order of an index,
+   damaged records and index blocks; lost clusters are not freed while a
+   record could not be read.  Not on a hibernated volume nor on one of an
+   NTFS other than 3.x. */
 #include "ofs/ntfs.h"
 
 #define OFS_NTFSCHK_INFO  0
 #define OFS_NTFSCHK_WARN  1
 #define OFS_NTFSCHK_ERROR 2
+#define OFS_NTFSCHK_FIXED 3              /* the message before has been repaired */
 
 /* the limits of the check's static memory; smaller under DOS, whose small
    model has 64 KB of data in all */
@@ -43,6 +53,7 @@
 struct ofs_ntfschk {
     /* set by the caller */
     ofs_ntfs_read_fn read;               /* sectors of the device */
+    ofs_ntfs_write_fn write;             /* 0: report only */
     void *dev;
     ofs_lba start;                       /* first sector of the volume */
     unsigned sshift;                     /* the device's sector size, a shift
@@ -55,7 +66,7 @@ struct ofs_ntfschk {
     ofs_u32 window;                      /* bits of the window */
     void *ctx;
     /* results */
-    ofs_u32 errors, warnings;
+    ofs_u32 errors, warnings, fixed;     /* fixed: repairs written */
     ofs_u32 clusters, cluster_size;      /* of the volume */
     ofs_u32 used, free;                  /* by $Bitmap */
     ofs_u32 lost;                        /* set in $Bitmap, used by nothing */
