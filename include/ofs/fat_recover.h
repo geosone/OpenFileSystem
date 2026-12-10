@@ -1,6 +1,6 @@
 #ifndef OFS_FAT_RECOVER_H
 #define OFS_FAT_RECOVER_H
-/* FAT12/16/32 and exFAT recovery for ORECOVER: the last attempt on a volume the
+/* FAT12/16/32, exFAT and NTFS recovery for ORECOVER: the last attempt on a volume the
    check cannot repair.  It never writes to the volume; the files go to the
    caller (another drive).  What it takes:
    - the boot sector, else the FAT32 backup (sector 6), else (when the
@@ -45,6 +45,23 @@
    file's clusters are its chain (NoFatChain: the run) while the bitmap
    marks them free, else the free ones after; one whose first cluster the
    bitmap marks used again is left out (overwritten).
+   NTFS (ofs_ntfsrec_run, src/ntfs/ntfs_recover.c): the boot sector, else
+   its backup at the end of the volume (sectors: the volume's size);
+   $MFT from its first record, else from $MFTMirr's, else the volume
+   searched for MFT records (their numbers in them, `searched`).  The tree
+   comes from every record's $FILE_NAME (its parent directory), not from
+   the directory indexes; a file or directory whose directory is gone
+   goes to \LOST with its name (counted in lost_dirs).  $DATA over its
+   extents (attribute lists), sparse and uninitialized parts as zeros,
+   LZNT1-compressed files decompressed; encrypted files are left out;
+   system files and $Extend are not saved.  CHAINS saves the runs of
+   clusters $Bitmap marks used that no record uses (\LOST\FILEnnnnn.CHK);
+   DELETED the records no longer in use (a deletion leaves their
+   attributes) to \DELETED with their path, those whose clusters $Bitmap
+   marks used again left out (overwritten).  SCAN is not needed: the
+   records are all read anyway.  Its work memory: four bytes per MFT
+   record, and with CHAINS two bits, with DELETED one bit per cluster; too
+   little gives OFS_FATREC_EMEM with need set.
    Paths handed to the caller are relative ("\DIR\FILE", UTF-8); names are
    made safe for FAT (control characters and \/:*?"<>| become _). */
 #include "ofs/types.h"
@@ -109,11 +126,16 @@ struct ofs_fatrec {
     ofs_u32 overwritten;                 /* deleted ones left out: their first cluster in use again */
     int from_backup;                     /* the boot sector was the backup */
     int texfat;                          /* exFAT with two FATs */
-    int searched;                        /* no boot sector: the geometry was searched for */
+    int searched;                        /* no boot sector: the geometry was searched for
+                                            (NTFS: no $MFT, its records searched for) */
+    ofs_u32 need;                        /* with OFS_FATREC_EMEM (NTFS): the memory needed */
 };
 
 /* 0: done (the results tell); OFS_FATREC_EBAD, _EIO, _EMEM, _ESTOP. */
 int ofs_fatrec_run(struct ofs_fatrec *);
 /* the same for exFAT; OFS_FATREC_EBAD: no exFAT boot sector */
 int ofs_exfatrec_run(struct ofs_fatrec *);
+/* the same for NTFS (bits 0); OFS_FATREC_EBAD: no NTFS boot sector, not
+   even the backup, or no MFT record found */
+int ofs_ntfsrec_run(struct ofs_fatrec *);
 #endif

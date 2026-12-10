@@ -38,6 +38,7 @@ check: all test dos-check
 	bash tests/exdefrag_host.sh
 	bash tests/recover_host.sh
 	bash tests/exrecover_host.sh
+	sh tests/ntfsrec_host.sh
 	bash tests/exchk_host.sh
 	bash tests/exfmt_host.sh
 	bash tests/fatfmt_host.sh
@@ -51,11 +52,12 @@ check: all test dos-check
 
 # the longer NTFS tests: random trees through ntfs-3g in all cluster sizes
 # (SEEDS from FIRST), a fragmented $MFT, and FUZZ damaged MFT records and
-# index blocks under AddressSanitizer (the reader, the check, its repair)
+# index blocks under AddressSanitizer (the reader, the check, its repair,
+# the recovery)
 FIRST ?= 1
 SEEDS ?= 8
 FUZZ  ?= 2000
-ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/ofsfuse
+ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/test_recover_asan $(H)/ofsfuse
 	sh tests/ntfs_write.sh
 	sh tests/ntfs_diff.sh $(FIRST) $(SEEDS)
 	sh tests/ntfs_mftfrag.sh
@@ -64,6 +66,12 @@ ntfs-check: $(H)/test_ntfs $(H)/test_ntfs_asan $(H)/test_ntfschk_asan $(H)/ofsfu
 	python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img $(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
 	NTFSCHK_FIX=$(BUILD)/ntfs-fuzz/repair.img python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img \
 		$(H)/test_ntfschk_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0,1,2
+	RECOVER_NULL=1 RECOVER_FLAGS=SCD python3 -I tests/ntfs_fuzz.py $(BUILD)/ntfs-fuzz/ntfs.img \
+		$(H)/test_recover_asan $(FIRST) $(FUZZ) $(BUILD)/ntfs-fuzz 0
+
+$(H)/test_recover_asan: tests/recover_test.c src/fat/fat_recover.c src/exfat/exfat_recover.c src/ntfs/ntfs_recover.c $(HDR)
+	@mkdir -p $(H)
+	$(CC) $(CPPFLAGS) -std=c99 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ $(filter %.c,$^)
 
 $(H)/test_ntfschk_asan: tests/ntfschk_test.c src/ntfs/ntfs_check.c $(CPSRC) $(HDR)
 	@mkdir -p $(H)
@@ -83,7 +91,7 @@ $(H)/test_exfmt: tests/exfmt_test.c src/exfat/exfat_format.c src/exfat/upcase.c 
 $(H)/test_fatchk: tests/fatchk_test.c src/fat/fat_check.c $(CPSRC) $(HDR)
 $(H)/test_defrag: tests/defrag_test.c src/fat/fat_defrag.c $(HDR)
 $(H)/test_exdefrag: tests/exdefrag_test.c src/exfat/exfat_defrag.c $(EXFAT) $(HDR)
-$(H)/test_recover: tests/recover_test.c src/fat/fat_recover.c src/exfat/exfat_recover.c $(HDR)
+$(H)/test_recover: tests/recover_test.c src/fat/fat_recover.c src/exfat/exfat_recover.c src/ntfs/ntfs_recover.c $(HDR)
 $(H)/test_fat_format: tests/fat_format_test.c src/fat/fat_format.c $(HDR)
 $(H)/test_fat_write: tests/fat_write_test.c $(FATSRC) $(HDR)
 $(H)/test_part: tests/part_test.c src/part/part.c $(HDR)

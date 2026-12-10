@@ -3,7 +3,10 @@
    FLAGS: S scan for lost directories, C lost chains (e.g. SC; - none).
    BAD: sectors that cannot be read, "a,b,c" or "a-b".
    The files go below OUTDIR (which must exist); a name that is there
-   already gets ~2, ~3 ...  Prints the counts. */
+   already gets ~2, ~3 ...  Prints the counts.  FAT, exFAT or NTFS by the
+   boot sector (or its backup); SECTOR: bytes per sector (512).  For the
+   fuzzing (tests/ntfs_fuzz.py): RECOVER_NULL=1 saves nothing (OUTDIR is
+   not used), RECOVER_FLAGS sets FLAGS. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <stdio.h>
@@ -20,7 +23,8 @@ static unsigned char *mem;
 static const char *outdir;
 static char bad[256];
 static unsigned long badlo[64], badhi[64];
-static unsigned nbad;
+static unsigned nbad, ssize = 512;
+static int null_out;
 
 static int img_read(void *dev, ofs_lba lba, void *buf)
 {
@@ -28,8 +32,8 @@ static int img_read(void *dev, ofs_lba lba, void *buf)
     (void)dev;
     for (i = 0; i < nbad; ++i)
         if (lba >= badlo[i] && lba <= badhi[i]) return -1;
-    if (fseek(image, (long)lba * 512, SEEK_SET)) return -1;
-    return fread(buf, 512, 1, image) == 1 ? 0 : -1;
+    if (fseek(image, (long)lba * ssize, SEEK_SET)) return -1;
+    return fread(buf, ssize, 1, image) == 1 ? 0 : -1;
 }
 
 static void *at(void *ctx, ofs_u32 off) { (void)ctx; return mem + off; }
@@ -46,6 +50,7 @@ static int t_mkdir(void *ctx, const char *p)
 {
     char h[2048];
     (void)ctx;
+    if (null_out) return 0;
     host_path(p, h, sizeof(h));
     return mkdir(h, 0755) && errno != EEXIST ? -1 : 0;
 }
@@ -56,6 +61,7 @@ static int t_create(void *ctx, const char *p, ofs_fsize size, ofs_u16 time, ofs_
     struct stat st;
     int k;
     (void)ctx, (void)size, (void)time, (void)date;
+    if (null_out) return 0;
     host_path(p, h, sizeof(h));
     strcpy(h2, h);
     for (k = 2; !stat(h2, &st); ++k) sprintf(h2, "%s~%d", h, k);
@@ -66,12 +72,14 @@ static int t_create(void *ctx, const char *p, ofs_fsize size, ofs_u16 time, ofs_
 static int t_write(void *ctx, const void *buf, unsigned len)
 {
     (void)ctx;
+    if (null_out) return 0;
     return fwrite(buf, 1, len, outf) == len ? 0 : -1;
 }
 
 static int t_close(void *ctx)
 {
     (void)ctx;
+    if (null_out) return 0;
     return fclose(outf) ? -1 : 0;
 }
 
@@ -85,13 +93,14 @@ int main(int argc, char **argv)
 {
     static ofs_u8 buf[2 * OFS_FATREC_MAXSECT];
     struct ofs_fatrec r;
-    const char *f = argc > 3 ? argv[3] : "SC";
+    const char *f = getenv("RECOVER_FLAGS") ? getenv("RECOVER_FLAGS") : argc > 3 ? argv[3] : "SC";
     char *p;
     int rc;
     if (argc < 3) { fputs("recover_test IMAGE OUTDIR [FLAGS [BAD]]\n", stderr); return 2; }
     if (!(image = fopen(argv[1], "rb"))) { perror(argv[1]); return 2; }
     outdir = argv[2];
-    if (argc > 4) {
+    null_out = getenv("RECOVER_NULL") != NULL;
+    if (argc > 4 && !getenv("RECOVER_FLAGS")) {
         strncpy(bad, argv[4], sizeof(bad) - 1);
         for (p = strtok(bad, ","); p && nbad < 64; p = strtok(NULL, ",")) {
             badlo[nbad] = strtoul(p, &p, 0);
@@ -108,18 +117,31 @@ int main(int argc, char **argv)
     r.msg = msg;
     r.mem = at, r.memsize = MEM, r.block = 1UL << 30;
     r.buf = buf;
-    if (fseek(image, 0, SEEK_END) == 0) r.sectors = (ofs_u32)(ftell(image) / 512);
+    if (getenv("SECTOR")) ssize = (unsigned)atoi(getenv("SECTOR"));
+    r.sector_size = ssize;
+    if (fseek(image, 0, SEEK_END) == 0) r.sectors = (ofs_u32)(ftell(image) / ssize);
     rewind(image);
     {
         unsigned char b[512];
-        if (fread(b, 1, sizeof(b), image) == sizeof(b) && !memcmp(b + 3, "EXFAT   ", 8)) rc = ofs_exfatrec_run(&r);
+        long last = (long)(r.sectors - 1) * ssize;
+        int ntfs = fread(b, 1, sizeof(b), image) == sizeof(b) && !memcmp(b + 3, "NTFS    ", 8);
+        if (!ntfs && fseek(image, last, SEEK_SET) == 0 && fread(b, 1, sizeof(b), image) == sizeof(b) &&
+            !memcmp(b + 3, "NTFS    ", 8)) ntfs = 1;
+        rewind(image);
+        if (ntfs || getenv("NTFS")) {
+            rc = ofs_ntfsrec_run(&r);
+            if (rc == OFS_FATREC_EMEM) printf("work memory: %lu bytes needed\n", (unsigned long)r.need);
+        } else if (fread(b, 1, sizeof(b), image) == sizeof(b) && !memcmp(b + 3, "EXFAT   ", 8)) rc = ofs_exfatrec_run(&r);
         else if (fseek(image, 12L * 512, SEEK_SET) == 0 && fread(b, 1, sizeof(b), image) == sizeof(b) &&
                  !memcmp(b + 3, "EXFAT   ", 8)) rc = ofs_exfatrec_run(&r);
         else rc = ofs_fatrec_run(&r);
     }
     if (rc) { printf("not recovered: %d\n", rc); return 2; }
     if (r.searched) printf("searched ");
-    if (r.bits == 64) printf("exFAT%s", r.texfat ? " (TexFAT)" : ""); else printf("FAT%u", r.bits);
+    if (r.from_backup) printf("backup ");
+    if (r.bits == 64) printf("exFAT%s", r.texfat ? " (TexFAT)" : "");
+    else if (!r.bits) printf("NTFS");
+    else printf("FAT%u", r.bits);
     printf(": %lu files, %lu directories, %lu bytes; guessed %lu, bad sectors %lu, lost directories %lu, "
            "lost chains %lu, failed %lu", (unsigned long)r.files, (unsigned long)r.dirs,
            (unsigned long)r.bytes_lo, (unsigned long)r.guessed, (unsigned long)r.bad, (unsigned long)r.lost_dirs,
