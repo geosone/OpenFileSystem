@@ -1323,11 +1323,14 @@ static int sf_ea(struct ofs_vol *v, struct ofs_node *dir, const struct ofs_diren
 #endif
 }
 
+/* the entry whose extended attributes or streams are asked for (one for
+   both: the DOS drivers keep it resident) */
+static struct ofs_dirent xde;
+
 /* the entry of name in dir for its extended attributes */
 static int ea_call(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len, int op,
                    const char *ea, void OFS_FAR *buf, ofs_u16 size, ofs_u16 *out)
 {
-    static struct ofs_dirent de;
     ofs_u32 pos;
     int r;
     *out = 0;
@@ -1335,14 +1338,14 @@ static int ea_call(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name,
 #ifndef OFS_NO_NTFS
     if (!len && v->fs == &fs_ntfs) return v->fs->ea(v, dir, 0, dir, op, ea, buf, size, out);   /* dir itself */
 #endif
-    if ((r = ofs_lookup(v, dir, name, len, &de))) return r;
+    if ((r = ofs_lookup(v, dir, name, len, &xde))) return r;
 #ifndef OFS_NO_NTFS
     if (v->fs == &fs_ntfs) pos = 0;               /* NTFS takes the file itself */
     else
 #endif
-    if ((r = entry_pos(v, &de.node, &pos))) return r;
-    if (sidecar(v)) return sf_ea(v, dir, &de, pos, op, ea, buf, size, out);
-    return v->fs->ea(v, dir, pos, &de.node, op, ea, buf, size, out);
+    if ((r = entry_pos(v, &xde.node, &pos))) return r;
+    if (sidecar(v)) return sf_ea(v, dir, &xde, pos, op, ea, buf, size, out);
+    return v->fs->ea(v, dir, pos, &xde.node, op, ea, buf, size, out);
 }
 
 int ofs_getea(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len, const char *ea,
@@ -1357,7 +1360,84 @@ int ofs_listea(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, uns
     return ea_call(v, dir, name, len, EA_LIST, NULL, buf, size, total);
 }
 
+/* the node of the entry name in dir for its streams (len 0: dir itself) */
+static int stream_node(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len,
+                       struct ofs_node **n)
+{
+    int r;
+#ifndef OFS_NO_NTFS
+    if (v->fs != &fs_ntfs) return OFS_ENOTSUP;
+#else
+    return OFS_ENOTSUP;
+#endif
+    if (!len) { *n = dir; return 0; }
+    if ((r = ofs_lookup(v, dir, name, len, &xde))) return r;
+    *n = &xde.node;
+    return 0;
+}
+
+int ofs_stream_next(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len, ofs_u32 *pos,
+                    ofs_u16 *sname, unsigned *slen)
+{
+    struct ofs_node *n;
+    int r = stream_node(v, dir, name, len, &n);
+    if (r) return r;
+#ifndef OFS_NO_NTFS
+    r = ofs_ntfs_stream_next(&v->u.ntfs, &n->u.ntfs, pos, sname, slen);
+    return r == OFS_NTFS_END ? OFS_END : nt_err(r);
+#else
+    (void)pos; (void)sname; (void)slen;
+    return OFS_ENOTSUP;
+#endif
+}
+
+int ofs_stream(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len, const ofs_u16 *sname,
+               unsigned slen, int create, struct ofs_node *out)
+{
+    struct ofs_node *n;
+    int r = stream_node(v, dir, name, len, &n);
+    if (r) return r;
+#ifndef OFS_NO_NTFS
+    out->attr = n->attr;
+    out->dir = 0;
+    if (!create) {
+        r = ofs_ntfs_stream(&v->u.ntfs, &n->u.ntfs, sname, slen, &out->u.ntfs);
+    } else {
+#ifdef OFS_READONLY
+        return OFS_EROFS;
+#else
+        ofs_u16 t = 0, d = 0;
+        WRITABLE(v);
+        if (v->host.now) v->host.now(v->dev, &t, &d);
+        r = ofs_ntfs_stream_create(&v->u.ntfs, &n->u.ntfs, sname, slen, t, d, &out->u.ntfs);
+#endif
+    }
+    out->size = out->u.ntfs.size;
+    return nt_err(r);
+#else
+    (void)sname; (void)slen; (void)create; (void)out;
+    return OFS_ENOTSUP;
+#endif
+}
+
 #ifndef OFS_READONLY
+int ofs_stream_remove(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len,
+                      const ofs_u16 *sname, unsigned slen)
+{
+    struct ofs_node *n;
+    ofs_u16 t = 0, d = 0;
+    int r;
+    WRITABLE(v);
+    if ((r = stream_node(v, dir, name, len, &n))) return r;
+#ifndef OFS_NO_NTFS
+    if (v->host.now) v->host.now(v->dev, &t, &d);
+    return nt_err(ofs_ntfs_stream_remove(&v->u.ntfs, &n->u.ntfs, sname, slen, t, d));
+#else
+    (void)sname; (void)slen; (void)t; (void)d;
+    return OFS_ENOTSUP;
+#endif
+}
+
 int ofs_setea(struct ofs_vol *v, struct ofs_node *dir, const ofs_u16 *name, unsigned len, const char *ea,
               const void OFS_FAR *val, ofs_u16 vlen, int how)
 {

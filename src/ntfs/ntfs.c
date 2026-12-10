@@ -134,8 +134,9 @@ static int fixup(ofs_u8 *b, unsigned size)
 }
 
 static int mft_sector(struct ofs_ntfs *v, ofs_u32 s, ofs_lba *lba);
-static int attr_is(const ofs_u8 *a, ofs_u32 len, ofs_u32 type, int i30, ofs_u32 vcn);
-static const ofs_u8 *find_attr(const struct ofs_ntfs *v, const ofs_u8 *b, ofs_u32 type, int i30);
+static int attr_is(const ofs_u8 *a, ofs_u32 len, ofs_u32 type, ofs_u32 sel, ofs_u32 vcn);
+static const ofs_u8 *find_attr(const struct ofs_ntfs *v, const ofs_u8 *b, ofs_u32 type, ofs_u32 sel);
+static int name_sel(const ofs_u8 *nm, unsigned len, ofs_u32 sel);
 static const ofs_u8 *res_value(const ofs_u8 *a, ofs_u32 *len);
 
 /* record no of $MFT into idx through the runs known so far (for
@@ -245,8 +246,9 @@ static int load_rec(struct ofs_ntfs *v, ofs_u32 no, ofs_u8 *b, ofs_u32 *cached)
     return OFS_NTFS_OK;
 }
 
-/* The attribute of type (name "$I30" when i30, else none) in record b, or 0. */
-static const ofs_u8 *find_attr(const struct ofs_ntfs *v, const ofs_u8 *b, ofs_u32 type, int i30)
+/* The attribute of type and name (sel: SEL_NONE, SEL_I30, a stream's) in
+   record b, or 0. */
+static const ofs_u8 *find_attr(const struct ofs_ntfs *v, const ofs_u8 *b, ofs_u32 type, ofs_u32 sel)
 {
     const ofs_u8 *a = b + rd16(b + 0x14), *end = b + v->rec_size;
     ofs_u32 t, len;
@@ -255,11 +257,8 @@ static const ofs_u8 *find_attr(const struct ofs_ntfs *v, const ofs_u8 *b, ofs_u3
         if (t == AT_END) break;
         len = rd32(a + 4);
         if (len < 0x18 || len > (ofs_u32)(end - a)) break;
-        if (t == type) {
-            if (!i30 && !a[9]) return a;
-            if (i30 && a[9] == 4 && (ofs_u32)rd16(a + 0x0A) + 8 <= len &&
-                !memcmp(a + rd16(a + 0x0A), "$\0I\0" "3\0" "0\0", 8)) return a;
-        }
+        if (t == type && (ofs_u32)rd16(a + 0x0A) + 2UL * a[9] <= len &&
+            name_sel(a + rd16(a + 0x0A), a[9], sel)) return a;
         a += len;
     }
     return 0;
@@ -387,22 +386,78 @@ void ofs_ntfs_rootdir(const struct ofs_ntfs *v, struct ofs_ntfs_file *f)
 
 /* ---- file data ---- */
 
-/* Does the attribute a of a record match type, name ("$I30" when i30, else
-   none) and, when non-resident, cover vcn? */
-static int attr_is(const ofs_u8 *a, ofs_u32 len, ofs_u32 type, int i30, ofs_u32 vcn)
+/* Attribute names: sel SEL_NONE (unnamed), SEL_I30 ("$I30", the
+   directory index), or a named data stream's: its length in UTF-16 units
+   above SEL_HASH, below the low 24 bits of the FNV-1a hash of its units
+   with a-z in capitals (Windows compares stream names without case; only
+   ASCII is folded here).  A selector is exact as long as no two streams
+   of a file share one: ofs_ntfs_stream refuses a file where they do. */
+#define SEL_NONE 0UL
+#define SEL_I30  1UL
+#define SEL_HASH 24
+
+static ofs_u16 fold(ofs_u16 c) { return c >= 'a' && c <= 'z' ? (ofs_u16)(c - 32) : c; }
+
+/* the selector of a stream name of len units (1-255): from name, or as
+   stored (UTF-16LE) at nm when name is 0 */
+static ofs_u32 sel_of(const ofs_u16 *name, const ofs_u8 *nm, unsigned len)
+{
+    ofs_u32 h = 2166136261UL;
+    unsigned i;
+    ofs_u16 c;
+    for (i = 0; i < len; ++i) {
+        c = fold(name ? name[i] : rd16(nm + 2 * i));
+        h = (h ^ (c & 0xFF)) * 16777619UL;
+        h = (h ^ (c >> 8)) * 16777619UL;
+    }
+    return (ofs_u32)len << SEL_HASH | (h & 0xFFFFFFUL);
+}
+
+static ofs_u32 stream_sel(const ofs_u16 *name, unsigned len) { return sel_of(name, 0, len); }
+
+/* does the name of len units at nm (as stored: UTF-16LE) match sel? */
+static int name_sel(const ofs_u8 *nm, unsigned len, ofs_u32 sel)
+{
+    if (sel == SEL_NONE) return !len;
+    if (sel == SEL_I30) return len == 4 && !memcmp(nm, "$\0I\0" "3\0" "0\0", 8);
+    return len == sel >> SEL_HASH && sel_of(0, nm, len) == sel;
+}
+
+/* Does the attribute a of a record match type, name (sel) and, when
+   non-resident, cover vcn? */
+static int attr_is(const ofs_u8 *a, ofs_u32 len, ofs_u32 type, ofs_u32 sel, ofs_u32 vcn)
 {
     if (rd32(a) != type) return 0;
-    if (i30 ? a[9] != 4 || (ofs_u32)rd16(a + 0x0A) + 8 > len ||
-              memcmp(a + rd16(a + 0x0A), "$\0I\0" "3\0" "0\0", 8) : a[9] != 0) return 0;
+    if ((ofs_u32)rd16(a + 0x0A) + 2UL * a[9] > len || !name_sel(a + rd16(a + 0x0A), a[9], sel)) return 0;
     return !a[8] || (len >= 0x40 && vcn >= rd32(a + 0x10) && vcn <= rd32(a + 0x18));
 }
 
-/* The attribute of type (named "$I30" when i30) of record no that covers
+/* the value of the attribute list l: *val, *len (a non-resident one read
+   into idx) */
+static int list_value(struct ofs_ntfs *v, const ofs_u8 *l, const ofs_u8 **val, ofs_u32 *len)
+{
+    if (l[8]) {                                 /* non-resident: into idx */
+        ofs_u32 i;
+        ofs_lba lba;
+        int rc;
+        if (rd32(l + 0x34) || (*len = rd32(l + 0x30)) > OFS_NTFS_MAXREC) return OFS_NTFS_ESIZE;
+        v->idx_no = NONE;
+        for (i = 0; i * 512 < *len; ++i) {
+            if ((rc = attr_sector(v, l, i, &lba))) return rc;
+            if (lba == NOBUF) return OFS_NTFS_EBAD;
+            if (blk_read(v, lba, v->idx + i * 512)) return OFS_NTFS_EIO;
+        }
+        *val = v->idx;
+    } else if (!(*val = res_value(l, len))) return OFS_NTFS_EBAD;
+    return OFS_NTFS_OK;
+}
+
+/* The attribute of type and name (sel) of record no that covers
    vcn (resident ones: any vcn), through the attribute list when the record
    has one (a non-resident list is read into idx): *pa points into b, which
    then holds the record it is in (*cached its number).  END when the
    record has no such attribute. */
-static int ext_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 type, int i30, ofs_u32 vcn,
+static int ext_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 type, ofs_u32 sel, ofs_u32 vcn,
                     ofs_u8 *b, ofs_u32 *cached, const ofs_u8 **pa)
 {
     const ofs_u8 *a, *l, *end, *val, *rend;
@@ -412,26 +467,14 @@ static int ext_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 type, int i30, ofs_u
     for (a = b + rd16(b + 0x14), rend = b + v->rec_size; a + 0x18 <= rend && rd32(a) != AT_END; a += alen) {
         alen = rd32(a + 4);
         if (alen < 0x18 || alen > (ofs_u32)(rend - a)) return OFS_NTFS_EBAD;
-        if (attr_is(a, alen, type, i30, vcn)) { *pa = a; return OFS_NTFS_OK; }
+        if (attr_is(a, alen, type, sel, vcn)) { *pa = a; return OFS_NTFS_OK; }
     }
     if (!(l = find_attr(v, b, AT_LIST, 0))) return OFS_NTFS_END;
-    if (l[8]) {                                 /* non-resident: into idx */
-        ofs_u32 i;
-        ofs_lba lba;
-        if (rd32(l + 0x34) || (len = rd32(l + 0x30)) > OFS_NTFS_MAXREC) return OFS_NTFS_ESIZE;
-        v->idx_no = NONE;
-        for (i = 0; i * 512 < len; ++i) {
-            if ((rc = attr_sector(v, l, i, &lba))) return rc;
-            if (lba == NOBUF) return OFS_NTFS_EBAD;
-            if (blk_read(v, lba, v->idx + i * 512)) return OFS_NTFS_EIO;
-        }
-        val = v->idx;
-    } else if (!(val = res_value(l, &len))) return OFS_NTFS_EBAD;
+    if ((rc = list_value(v, l, &val, &len))) return rc;
     /* the last entry of the type that starts at or before vcn */
     for (l = val, end = val + len; l + 0x1A <= end && rd16(l + 4) >= 0x1A && l + rd16(l + 4) <= end; l += rd16(l + 4)) {
         if (rd32(l) != type) continue;
-        if (i30 ? l[6] != 4 || l + l[7] + 8 > end || memcmp(l + l[7], "$\0I\0" "3\0" "0\0", 8) : l[6] != 0)
-            continue;
+        if (l + l[7] + 2 * l[6] > end || !name_sel(l + l[7], l[6], sel)) continue;
         any = 1;
         if (rd32(l + 0x0C) || rd32(l + 8) > vcn) break;
         target = rd32(l + 0x10);
@@ -442,15 +485,16 @@ static int ext_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 type, int i30, ofs_u
     for (a = b + rd16(b + 0x14); a + 0x18 <= rend && rd32(a) != AT_END; a += alen) {
         alen = rd32(a + 4);
         if (alen < 0x18 || alen > (ofs_u32)(rend - a)) return OFS_NTFS_EBAD;
-        if (attr_is(a, alen, type, i30, vcn)) { *pa = a; return OFS_NTFS_OK; }
+        if (attr_is(a, alen, type, sel, vcn)) { *pa = a; return OFS_NTFS_OK; }
     }
     return OFS_NTFS_EBAD;
 }
 
-/* the unnamed $DATA of record no covering vcn, in rec2 */
-static int data_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 vcn, const ofs_u8 **pa)
+/* the $DATA (sel: unnamed, or a stream's) of record no covering vcn, in
+   rec2 */
+static int data_attr(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 sel, ofs_u32 vcn, const ofs_u8 **pa)
 {
-    int rc = ext_attr(v, no, AT_DATA, 0, vcn, v->rec2, &v->rec2_no, pa);
+    int rc = ext_attr(v, no, AT_DATA, sel, vcn, v->rec2, &v->rec2_no, pa);
     return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
 }
 
@@ -541,7 +585,7 @@ static int comp_chunk(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u32 k)
     for (i = 0; i < CU_CLU; ++i) {
         vcn = first + i;
         if (!f->rlen || vcn < f->idx || vcn - f->idx >= f->rlen) {
-            if ((rc = data_attr(v, f->first, vcn, &a))) return rc;
+            if ((rc = data_attr(v, f->first, f->sname, vcn, &a))) return rc;
             if (!a[8]) return OFS_NTFS_EBAD;
             if ((rc = attr_run(a, vcn, &r))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
             f->idx = r.vcn; f->clu = r.lcn; f->rlen = r.len;
@@ -592,7 +636,7 @@ int ofs_ntfs_read(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, vo
     if (off >= f->size) return OFS_NTFS_OK;
     if (len > f->size - off) len = (ofs_u16)(f->size - off);
     if (f->nofat == 1) {                            /* resident */
-        if ((rc = data_attr(v, f->first, 0, &a))) return rc;
+        if ((rc = data_attr(v, f->first, f->sname, 0, &a))) return rc;
         if (!(val = res_value(a, &vlen)) || off + len > vlen) return OFS_NTFS_EBAD;
         fmemcpy(out, val + (unsigned)off, len);
         *done = len;
@@ -613,7 +657,7 @@ int ofs_ntfs_read(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, vo
             sec = (ofs_u32)(off >> 9);
             vcn = sec >> v->cshift;
             if (!f->rlen || vcn < f->idx || vcn - f->idx >= f->rlen) {
-                if ((rc = data_attr(v, f->first, vcn, &a))) return rc;
+                if ((rc = data_attr(v, f->first, f->sname, vcn, &a))) return rc;
                 if (!a[8]) return OFS_NTFS_EBAD;
                 if ((rc = attr_run(a, vcn, &r))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
                 f->idx = r.vcn; f->clu = r.lcn; f->rlen = r.len;
@@ -646,7 +690,7 @@ int ofs_ntfs_bmap(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, of
     sec = (ofs_u32)(off >> 9);
     vcn = sec >> v->cshift;
     if (!f->rlen || vcn < f->idx || vcn - f->idx >= f->rlen) {
-        if ((rc = data_attr(v, f->first, vcn, &a))) return rc;
+        if ((rc = data_attr(v, f->first, f->sname, vcn, &a))) return rc;
         if (!a[8]) return OFS_NTFS_ENOSPACE;
         if ((rc = attr_run(a, vcn, &r))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
         f->idx = r.vcn; f->clu = r.lcn; f->rlen = r.len;
@@ -657,11 +701,13 @@ int ofs_ntfs_bmap(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, of
     return OFS_NTFS_OK;
 }
 
+static int data_stat(struct ofs_ntfs *v, struct ofs_ntfs_file *f);
+
 /* attributes, time and size of record no into e (rec2) */
 static int stat_rec(struct ofs_ntfs *v, ofs_u32 no, struct ofs_ntfs_ent *e)
 {
     const ofs_u8 *a, *val;
-    ofs_u32 len, fl;
+    ofs_u32 len;
     int rc;
     struct ofs_ntfs_file *f = &e->file;
     memset(f, 0, sizeof(*f));
@@ -683,7 +729,16 @@ static int stat_rec(struct ofs_ntfs *v, ofs_u32 no, struct ofs_ntfs_ent *e)
         f->root = 1;
         return OFS_NTFS_OK;
     }
-    if ((rc = data_attr(v, no, 0, &a))) return rc;
+    return data_stat(v, f);
+}
+
+/* the size and kind of f's data (f->first, f->sname set) */
+static int data_stat(struct ofs_ntfs *v, struct ofs_ntfs_file *f)
+{
+    const ofs_u8 *a;
+    ofs_u32 len, fl;
+    int rc;
+    if ((rc = data_attr(v, f->first, f->sname, 0, &a))) return rc;
     if (!a[8]) {
         if (!res_value(a, &len)) return OFS_NTFS_EBAD;
         f->size = f->valid = len;
@@ -708,6 +763,87 @@ static int stat_rec(struct ofs_ntfs *v, ofs_u32 no, struct ofs_ntfs_ent *e)
 #endif
     if (f->valid > f->size) f->valid = f->size;
     return OFS_NTFS_OK;
+}
+
+/* ---- named data streams ----
+   A file's (or directory's) named $DATA attributes, as Windows keeps
+   alternate data streams: listed from the base record, or from the
+   attribute list when the record has one (the extent at VCN 0 of each).
+   A stream is opened as an ofs_ntfs_file of its own (sname its selector),
+   which ofs_ntfs_read, _write and _resize take as they take a file. */
+
+/* the k-th stream of record no: its name (len units) */
+static int stream_at(struct ofs_ntfs *v, ofs_u32 no, ofs_u32 k, ofs_u16 *name, unsigned *len)
+{
+    const ofs_u8 *a, *l, *val, *end, *rend, *nm = 0;
+    ofs_u32 alen, vlen;
+    unsigned nl = 0, i;
+    int rc;
+    if ((rc = load_rec(v, no, v->rec2, &v->rec2_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+    if ((l = find_attr(v, v->rec2, AT_LIST, SEL_NONE))) {
+        if ((rc = list_value(v, l, &val, &vlen))) return rc;
+        for (l = val, end = val + vlen; l + 0x1A <= end && rd16(l + 4) >= 0x1A && l + rd16(l + 4) <= end;
+             l += rd16(l + 4)) {
+            if (rd32(l) != AT_DATA || !l[6] || rd32(l + 8) || rd32(l + 0x0C)) continue;
+            if (l + l[7] + 2 * l[6] > end) return OFS_NTFS_EBAD;
+            if (k--) continue;
+            nm = l + l[7]; nl = l[6];
+            break;
+        }
+    } else {
+        for (a = v->rec2 + rd16(v->rec2 + 0x14), rend = v->rec2 + v->rec_size;
+             a + 0x18 <= rend && rd32(a) != AT_END; a += alen) {
+            alen = rd32(a + 4);
+            if (alen < 0x18 || alen > (ofs_u32)(rend - a)) return OFS_NTFS_EBAD;
+            if (rd32(a) != AT_DATA || !a[9]) continue;
+            if ((ofs_u32)rd16(a + 0x0A) + 2UL * a[9] > alen) return OFS_NTFS_EBAD;
+            if (a[8] && (alen < 0x40 || rd32(a + 0x10) || rd32(a + 0x14))) continue;
+            if (k--) continue;
+            nm = a + rd16(a + 0x0A); nl = a[9];
+            break;
+        }
+    }
+    if (!nm) return OFS_NTFS_END;
+    for (i = 0; i < nl; ++i) name[i] = rd16(nm + 2 * i);
+    *len = nl;
+    return OFS_NTFS_OK;
+}
+
+int ofs_ntfs_stream_next(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u32 *pos, ofs_u16 *name, unsigned *len)
+{
+    int rc = stream_at(v, f->first, *pos, name, len);
+    if (!rc) ++*pos;
+    return rc;
+}
+
+static int same_name(const ofs_u16 *a, const ofs_u16 *b, unsigned len)
+{
+    unsigned i;
+    for (i = 0; i < len; ++i)
+        if (fold(a[i]) != fold(b[i])) return 0;
+    return 1;
+}
+
+int ofs_ntfs_stream(struct ofs_ntfs *v, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                    struct ofs_ntfs_file *out)
+{
+    ofs_u16 u[255];
+    unsigned ul;
+    ofs_u32 k, sel;
+    int rc, found = 0;
+    if (!len || len > 255) return OFS_NTFS_ENAME;
+    sel = stream_sel(name, len);
+    for (k = 0; (rc = stream_at(v, f->first, k, u, &ul)) == OFS_NTFS_OK; ++k) {
+        if (stream_sel(u, ul) != sel) continue;
+        if (ul != len || !same_name(u, name, len)) return OFS_NTFS_ENOSPACE;   /* two share a selector */
+        found = 1;
+    }
+    if (rc != OFS_NTFS_END) return rc;
+    if (!found) return OFS_NTFS_ENOATTR;
+    memset(out, 0, sizeof(*out));
+    out->first = f->first;
+    out->sname = sel;
+    return data_stat(v, out);
 }
 
 /* ---- directories ---- */
@@ -1564,7 +1700,7 @@ static int log_reset(struct ofs_ntfs *v)
     nblk = (ofs_u32)((e.file.size + 511) >> 9);
     for (blk = 0; blk < nblk; ++blk) {
         vcn = blk >> v->cshift;
-        if ((rc = data_attr(v, 2, vcn, &a))) return rc;
+        if ((rc = data_attr(v, 2, SEL_NONE, vcn, &a))) return rc;
         if (!a[8] || (rc = attr_run(a, vcn, &r))) return rc ? rc : OFS_NTFS_EBAD;
         if (r.lcn == NONE) continue;
         lba = ((ofs_lba)(r.lcn + (vcn - r.vcn)) << v->cshift) + (blk & ((1UL << v->cshift) - 1));
@@ -1649,7 +1785,7 @@ static int finish_si(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u16 time, 
     ofs_u8 *val, *b, si[0x24];
     const ofs_u8 *a, *d;
     ofs_u32 len, alen, parent[4];
-    ofs_u64 t, alloc = 0;
+    ofs_u64 t, alloc = 0, size = f->size;
     unsigned np = 0, i;
     int rc;
     if ((rc = load_rec(v, f->first, v->rec2, &v->rec2_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
@@ -1672,13 +1808,16 @@ static int finish_si(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u16 time, 
     if (rd32(si + 0x20) & 0x400) ext = 0;      /* a reparse point */
     if ((d = find_attr(v, b, AT_DATA, 0)))
         alloc = d[8] ? rd64(d + 0x28) : (rd32(d + 0x10) + 7) & ~7UL;
+    /* a stream's: the $FILE_NAMEs and entries keep the unnamed data's
+       sizes (as Windows keeps them) */
+    if (f->sname) size = !d ? 0 : d[8] ? rd64(d + 0x30) : rd32(d + 0x10);
     for (a = b + rd16(b + 0x14); a + 0x18 <= b + v->rec_size && rd32(a) != AT_END; a += alen) {
         alen = rd32(a + 4);
         if (alen < 0x18 || alen > (ofs_u32)(b + v->rec_size - a)) return OFS_NTFS_EBAD;
         if (rd32(a) == AT_FNAME && (val = (ofs_u8 *)res_value(a, &len)) && len >= 0x42) {
             if (sizes) {
                 wr64(val + 0x28, alloc);
-                wr64(val + 0x30, (ofs_u64)f->size);
+                wr64(val + 0x30, size);
             }
             if (ext) wr32(val + 0x3C, *ext);
             if (!rd16(val + 4) && np < 4 && (!np || parent[np - 1] != rd32(val))) parent[np++] = rd32(val);
@@ -1686,7 +1825,7 @@ static int finish_si(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u16 time, 
     }
     if ((rc = write_rec(v, f->first, b))) return rc;
     for (i = 0; i < np; ++i)
-        if ((rc = dup_info(v, parent[i], f->first, si, alloc, (ofs_u64)f->size, ext))) return rc;
+        if ((rc = dup_info(v, parent[i], f->first, si, alloc, size, ext))) return rc;
     return OFS_NTFS_OK;
 }
 
@@ -1696,7 +1835,7 @@ static int base_data(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u8 **pa)
 {
     const ofs_u8 *a;
     int rc;
-    if ((rc = data_attr(v, f->first, 0, &a))) return rc;
+    if ((rc = data_attr(v, f->first, f->sname, 0, &a))) return rc;
     if (v->rec2_no != f->first) return OFS_NTFS_ENOSPACE;   /* in an extension record */
     if (a[8] && (rd32(a + 0x10) || rd32(a + 0x14) ||
                  rd64(a + 0x18) + 1 != (rd64(a + 0x28) >> (9 + v->cshift))))
@@ -1766,9 +1905,9 @@ int ofs_ntfs_set_attr(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_u8 attr)
 int ofs_ntfs_resize(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize size, ofs_u16 time, ofs_u16 date)
 {
     struct ofs_ntfs_run *rs = (struct ofs_ntfs_run *)v->idx;
-    ofs_u32 cb = clu_bytes(v), have, need, vlen, voff, i;
+    ofs_u32 cb = clu_bytes(v), have, need, vlen, voff, i, nh;
     ofs_u64 init;
-    unsigned n = 0;
+    unsigned n = 0, nl;
     ofs_u8 *a, *val, blk[512];
     int rc;
     if (!v->write) return OFS_NTFS_EROFS;
@@ -1802,12 +1941,17 @@ int ofs_ntfs_resize(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize size,
             lba = ((ofs_lba)(rs[j].lcn + (c - rs[j].vcn)) << v->cshift) + ((i >> 9) & ((1UL << v->cshift) - 1));
             if ((rc = blk_patch(v, lba, 0, blk, 512))) { cut_runs(v, rs, &n, 0); return rc; }
         }
-        /* the attribute becomes non-resident: header 0x40, then the runs */
-        if ((rc = attr_resize(v, v->rec2, a, 0x48))) { cut_runs(v, rs, &n, 0); return rc; }
-        memset(a + 0x10, 0, 0x38);
-        a[8] = 1; a[9] = 0;
+        /* the attribute becomes non-resident: header 0x40, its name (a
+           stream's), then the runs */
+        nl = a[9];
+        if (nl) memcpy(blk, a + rd16(a + 0x0A), 2 * nl);   /* the value is out: blk is free */
+        nh = 0x40 + ((2UL * nl + 7) & ~7UL);
+        if ((rc = attr_resize(v, v->rec2, a, nh + 8))) { cut_runs(v, rs, &n, 0); return rc; }
+        memset(a + 0x10, 0, nh + 8 - 0x10);
+        a[8] = 1;
+        if (nl) memcpy(a + 0x40, blk, 2 * nl);
         wr16(a + 0x0A, 0x40);
-        wr16(a + 0x20, 0x40);
+        wr16(a + 0x20, (ofs_u16)nh);
         if ((rc = put_runs(v, v->rec2, a, rs, n, size, vlen))) {
             v->rec2_no = NONE;                  /* the record in memory is spoilt: read again */
             cut_runs(v, rs, &n, 0);
@@ -1860,7 +2004,7 @@ int ofs_ntfs_write(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, c
         if ((rc = ofs_ntfs_resize(v, f, off + len, time, date))) return rc;
     }
     if (f->nofat == 1) {                            /* resident: in the record */
-        if ((rc = data_attr(v, f->first, 0, &a))) return rc;
+        if ((rc = data_attr(v, f->first, f->sname, 0, &a))) return rc;
         if (!(val = (ofs_u8 *)res_value(a, &vlen)) || off + len > vlen) return OFS_NTFS_EBAD;
         fmemcpy(val + (unsigned)off, in8, len);
         if ((rc = write_rec(v, v->rec2_no, v->rec2))) return rc;
@@ -1879,7 +2023,7 @@ int ofs_ntfs_write(struct ofs_ntfs *v, struct ofs_ntfs_file *f, ofs_fsize off, c
         sec = (ofs_u32)(pos >> 9);
         vcn = sec >> v->cshift;
         if (!f->rlen || vcn < f->idx || vcn - f->idx >= f->rlen) {
-            if ((rc = data_attr(v, f->first, vcn, &a))) return rc;
+            if ((rc = data_attr(v, f->first, f->sname, vcn, &a))) return rc;
             if (!a[8]) return OFS_NTFS_EBAD;
             if ((rc = attr_run(a, vcn, &r))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
             f->idx = r.vcn; f->clu = r.lcn; f->rlen = r.len;
@@ -3121,6 +3265,101 @@ int ofs_ntfs_ea_set(struct ofs_ntfs *v, struct ofs_ntfs_file *f, const char *nam
     if (!date) c.at = -1;
     return finish_si(v, f, 0, 0, 0, &c, &total);
 }
+
+/* A named data stream made, empty and resident, in f's base record (in
+   the attribute order Windows keeps: by type, then by name, the unnamed
+   one first); *out opened.  Removed: its clusters free, the attribute
+   out of the record. */
+static int stream_name_ok(const ofs_u16 *name, unsigned len)
+{
+    unsigned i;
+    if (!len || len > 255) return 0;
+    for (i = 0; i < len; ++i)
+        if (!name[i] || name[i] == ':' || name[i] == '/' || name[i] == '\\') return 0;
+    return 1;
+}
+
+/* -1, 0, 1: the stored name nm (len units) against name, folded */
+static int name_cmp(const ofs_u8 *nm, unsigned nl, const ofs_u16 *name, unsigned len)
+{
+    unsigned i;
+    for (i = 0; i < nl && i < len; ++i) {
+        ofs_u16 x = fold(rd16(nm + 2 * i)), y = fold(name[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return nl < len ? -1 : nl > len;
+}
+
+int ofs_ntfs_stream_create(struct ofs_ntfs *v, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                           ofs_u16 time, ofs_u16 date, struct ofs_ntfs_file *out)
+{
+    ofs_u8 *b, *a;
+    ofs_u32 used, alloc, at, alen, nlen = (2UL * len + 7) & ~7UL, need = 0x18 + nlen;
+    unsigned i;
+    int rc;
+    if (!v->write) return OFS_NTFS_EROFS;
+    if (f->first < 16) return OFS_NTFS_EROFS;
+    if (!stream_name_ok(name, len)) return OFS_NTFS_ENAME;
+    rc = ofs_ntfs_stream(v, f, name, len, out);
+    if (rc == OFS_NTFS_OK) return OFS_NTFS_EEXIST;
+    if (rc != OFS_NTFS_ENOATTR) return rc;
+    if ((rc = log_reset(v))) return rc;         /* first: it uses rec2 */
+    if ((rc = load_rec(v, f->first, v->rec2, &v->rec2_no))) return rc == OFS_NTFS_END ? OFS_NTFS_EBAD : rc;
+    b = v->rec2;
+    if (find_attr(v, b, AT_LIST, SEL_NONE)) return OFS_NTFS_ENOSPACE;   /* the list would need it too */
+    used = rd32(b + 0x18); alloc = rd32(b + 0x1C);
+    if (alloc > v->rec_size || used > alloc) return OFS_NTFS_EBAD;
+    if (used + need > alloc) return OFS_NTFS_ENOSPACE;
+    for (at = rd16(b + 0x14); at + 8 <= used && rd32(b + at) != AT_END; at += alen) {
+        alen = rd32(b + at + 4);
+        if (alen < 0x18 || at + alen > used) return OFS_NTFS_EBAD;
+        if (rd32(b + at) > AT_DATA) break;
+        if (rd32(b + at) == AT_DATA && b[at + 9] &&
+            name_cmp(b + at + rd16(b + at + 0x0A), b[at + 9], name, len) > 0) break;
+    }
+    if (at + 8 > used) return OFS_NTFS_EBAD;
+    memmove(b + at + need, b + at, used - at);
+    a = b + at;
+    memset(a, 0, need);
+    wr32(a, AT_DATA);
+    wr32(a + 4, need);
+    a[9] = (ofs_u8)len;
+    wr16(a + 0x0A, 0x18);
+    wr16(a + 0x0E, rd16(b + 0x28));             /* the next attribute id */
+    wr16(b + 0x28, (ofs_u16)(rd16(b + 0x28) + 1));
+    wr16(a + 0x14, (ofs_u16)need);              /* the (empty) value after the name */
+    for (i = 0; i < len; ++i) wr16(a + 0x18 + 2 * i, name[i]);
+    wr32(b + 0x18, used + need);
+    if ((rc = write_rec(v, f->first, b))) return rc;
+    memset(out, 0, sizeof(*out));
+    out->first = f->first;
+    out->sname = stream_sel(name, len);
+    out->nofat = 1;
+    return finish(v, out, time, date, 0);
+}
+
+int ofs_ntfs_stream_remove(struct ofs_ntfs *v, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                           ofs_u16 time, ofs_u16 date)
+{
+    struct ofs_ntfs_run *rs = (struct ofs_ntfs_run *)v->idx;
+    struct ofs_ntfs_file s;
+    unsigned n = 0;
+    ofs_u8 *a;
+    int rc;
+    if (!v->write) return OFS_NTFS_EROFS;
+    if (f->first < 16) return OFS_NTFS_EROFS;
+    if ((rc = ofs_ntfs_stream(v, f, name, len, &s))) return rc;
+    if ((rc = log_reset(v))) return rc;         /* before base_data: it uses rec2 */
+    if ((rc = base_data(v, &s, &a))) return rc;
+    if (a[8]) {
+        v->idx_no = NONE;                       /* idx holds the runs */
+        if ((rc = runs_get(a, rs, &n)) || (rc = cut_runs(v, rs, &n, 0))) return rc;
+    }
+    attr_remove(v->rec2, a);
+    if ((rc = write_rec(v, f->first, v->rec2))) return rc;
+    return finish(v, &s, time, date, 0);
+}
+
 #ifdef OFS_NTFS_HAS_RELOCATE
 /* ---- defragmenting: moving a non-resident attribute ----
    The attribute's runlist is rewritten in its record with the record's

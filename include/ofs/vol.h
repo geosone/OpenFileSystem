@@ -222,6 +222,21 @@ int ofs_setea(struct ofs_vol *, struct ofs_node *dir, const ofs_u16 *name, unsig
 #define OFS_EA_CREATE  1
 #define OFS_EA_REPLACE 2
 #define OFS_EA_REMOVE  3
+/* Named data streams of the entry name in dir (len 0: dir itself; NTFS's
+   alternate data streams, OFS_ENOTSUP elsewhere): ofs_stream_next the name
+   (UTF-16, *slen units) of the next one from *pos (0: the first; OFS_END:
+   no more); ofs_stream opens one into *out, a node that ofs_read,
+   ofs_write and ofs_resize take as a file (OFS_ENOATTR: no such stream;
+   with create it is made empty, OFS_EEXIST when it is there);
+   ofs_stream_remove removes it.  Names are compared with a-z folded. */
+int ofs_stream_next(struct ofs_vol *, struct ofs_node *dir, const ofs_u16 *name, unsigned len, ofs_u32 *pos,
+                    ofs_u16 *sname, unsigned *slen);
+int ofs_stream(struct ofs_vol *, struct ofs_node *dir, const ofs_u16 *name, unsigned len, const ofs_u16 *sname,
+               unsigned slen, int create, struct ofs_node *out);
+#ifndef OFS_READONLY
+int ofs_stream_remove(struct ofs_vol *, struct ofs_node *dir, const ofs_u16 *name, unsigned len,
+                      const ofs_u16 *sname, unsigned slen);
+#endif
 /* The value's length in *vlen, the value into buf unless size is 0. */
 int ofs_getea(struct ofs_vol *, struct ofs_node *dir, const ofs_u16 *name, unsigned len, const char *ea,
               void OFS_FAR *buf, ofs_u16 size, ofs_u16 *vlen);

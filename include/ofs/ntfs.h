@@ -120,6 +120,8 @@ struct ofs_ntfs_file {
     ofs_u8 nofat;                /* 1 resident data, 2 encrypted, 3 compressed */
     ofs_u8 big;                  /* narrow: 4 GB or larger, cut */
     ofs_u8 root;                 /* a directory */
+    ofs_u32 sname;               /* 0: the file's data; else which named
+                                     data stream (ofs_ntfs_stream) */
 };
 
 struct ofs_ntfs_ent {
@@ -168,6 +170,16 @@ int ofs_ntfs_lookup(struct ofs_ntfs *, struct ofs_ntfs_file *dir, const char fcb
 int ofs_ntfs_ea_get(struct ofs_ntfs *, struct ofs_ntfs_file *f, const char *name, void OFS_FAR *buf,
                     ofs_u16 size, ofs_u16 *len);
 int ofs_ntfs_ea_list(struct ofs_ntfs *, struct ofs_ntfs_file *f, char OFS_FAR *buf, ofs_u16 size, ofs_u16 *len);
+/* Named data streams of f (a file's or a directory's named $DATA, as
+   Windows keeps alternate data streams): ofs_ntfs_stream_next the name
+   (len UTF-16 units, 1-255) of the next one from *pos (0: the first;
+   OFS_NTFS_END: no more); ofs_ntfs_stream opens one by name (compared
+   with a-z folded; OFS_NTFS_ENOATTR: none) into *out, which
+   ofs_ntfs_read, _write and _resize then take as a file (its size is the
+   stream's, f's $FILE_NAMEs keep the unnamed data's). */
+int ofs_ntfs_stream_next(struct ofs_ntfs *, struct ofs_ntfs_file *f, ofs_u32 *pos, ofs_u16 *name, unsigned *len);
+int ofs_ntfs_stream(struct ofs_ntfs *, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                    struct ofs_ntfs_file *out);
 #ifndef OFS_READONLY
 /* Writing, stage 1: data overwritten where it is (no allocation, no size
    change).  ofs_ntfs_set_write allows it when the volume is NTFS 3.x,
@@ -233,6 +245,15 @@ int ofs_ntfs_rename(struct ofs_ntfs *, struct ofs_ntfs_file *dir, ofs_u32 no, st
 #define OFS_NTFS_EA_REMOVE  3
 int ofs_ntfs_ea_set(struct ofs_ntfs *, struct ofs_ntfs_file *f, const char *name, const void OFS_FAR *val,
                     ofs_u16 vlen, int how, ofs_u16 time, ofs_u16 date);
+/* A named data stream made (empty, resident, in f's base record:
+   OFS_NTFS_ENOSPACE when the record has no room or an attribute list;
+   OFS_NTFS_EEXIST when it is there; OFS_NTFS_ENAME for a name with ':',
+   '/', '\\' or NUL) and opened into *out, or removed (its clusters free);
+   f's record changed time set. */
+int ofs_ntfs_stream_create(struct ofs_ntfs *, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                           ofs_u16 time, ofs_u16 date, struct ofs_ntfs_file *out);
+int ofs_ntfs_stream_remove(struct ofs_ntfs *, struct ofs_ntfs_file *f, const ofs_u16 *name, unsigned len,
+                           ofs_u16 time, ofs_u16 date);
 #ifdef OFS_NTFS_HAS_RELOCATE
 /* Defragmentation.  ofs_ntfs_records: the records $MFT has.
    ofs_ntfs_extent: the next non-resident attribute with clusters of

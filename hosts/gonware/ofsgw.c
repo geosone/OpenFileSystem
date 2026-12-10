@@ -338,6 +338,57 @@ static int xattr(struct fs_node *dir, const char *name, int op, const char *ea, 
 	return r == OFS_ENOATTR ? FS_ENOATTR : r == OFS_ERANGE ? FS_ERANGE : r;
 }
 
+/* named data streams (NTFS's; the others answer OFS_ENOTSUP) */
+static int stream(struct fs_node *dir, const char *name, int op, const char *sn, struct fs_node *out, void *buf,
+		  uint32_t size, uint32_t *len)
+{
+	static uint16_t s16[256];
+	static char u8[3 * 255 + 1];
+	unsigned l = fs_utf8_to16(name, n16, 256), sl = 0, k;
+	struct ofs_vol *v = VOL(dir->vol);
+	ofs_u32 pos = 0;
+	int r;
+
+	if (l > 255)
+		return FS_ENOENT;
+	if (op != FS_STREAM_LIST && ((sl = fs_utf8_to16(sn, s16, 256)) > 255 || !sl))
+		return FS_ENAME;
+	switch (op) {
+	case FS_STREAM_OPEN:
+	case FS_STREAM_CREATE:
+		r = ofs_stream(v, NODE(dir), n16, l, s16, sl, op == FS_STREAM_CREATE, NODE(out));
+		if (!r) {
+			out->vol = dir->vol;
+			out->dir = 0;
+			out->attr = NODE(out)->attr;
+			out->size = NODE(out)->size;
+		}
+		break;
+#ifndef OFS_READONLY
+	case FS_STREAM_REMOVE:
+		r = ofs_stream_remove(v, NODE(dir), n16, l, s16, sl);
+		break;
+#endif
+	case FS_STREAM_LIST:
+		*len = 0;
+		while ((r = ofs_stream_next(v, NODE(dir), n16, l, &pos, s16, &sl)) == OFS_OK) {
+			fs_utf16_to8(s16, sl, u8);
+			k = (unsigned)strlen(u8) + 1;
+			if (size && *len + k > size)
+				return FS_ERANGE;
+			if (size)
+				memcpy((char *)buf + *len, u8, k);
+			*len += k;
+		}
+		if (r == OFS_END)
+			r = OFS_OK;
+		break;
+	default:
+		r = OFS_EROFS;
+	}
+	return r == OFS_ENOATTR ? FS_ENOATTR : r == OFS_ENAME ? FS_ENAME : r;
+}
+
 static int bmap(struct fs_node *n, uint64_t off, uint64_t *lba)
 {
 	ofs_lba l;
@@ -364,6 +415,7 @@ const struct fs_driver ofs_gw_driver = {
 	xattr,
 	bmap,
 	NULL, NULL, NULL, /* open, dup, close: nothing kept per handle */
+	stream,
 };
 
 /* from the module's init: its heap owner holds the volumes' buffers */
